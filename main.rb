@@ -17,20 +17,44 @@ start_color
 curs_set(0) # Hide the cursor
 noecho # Disable echoing of typed characters
 
-# Create a window
-win = Window.new(8, 25, 1, 1) # height, width, start_y, start_x
-win.box # Draw a box around the window
-
 # Menu options
 options = radios.keys
+longes_word = options.sort_by { it.size }.last.size
 index = 0
+
+l1 = "     _   _           _   _"
+l2 = "    /   /             \\   \\ "
+l3 = "   (   (  (` (-o-) `)  )   )"
+l4 = "    \\   \\_ `  -+-  ` _/   /"
+l5 = "     \\_       -+-       _/"
+l6 = "              -+-"
+l7 = "            FFRADIO"
+setpos(1,1)
+addstr(l1)
+setpos(2,1)
+addstr(l2)
+setpos(3,1)
+addstr(l3)
+setpos(4,1)
+addstr(l4)
+setpos(5,1)
+addstr(l5)
+setpos(6,1)
+addstr(l6)
+setpos(8,1)
+addstr(l7)
+refresh
+
+# Create a window
+win = Window.new(options.size + 2, longes_word + 8, 9, 1) # height, width, start_y, start_x
+win.box # Draw a box around the window
 
 loop do
   previous_handler = Signal.trap("INT") {}
 
   win.clear
   win.box
-  init_pair(1, COLOR_WHITE, COLOR_RED)
+  init_pair(1, COLOR_BLACK, COLOR_YELLOW)
   attrs = color_pair(1)
   options.each_with_index do |option, i|
     win.setpos(i+1,2)
@@ -61,10 +85,10 @@ loop do
         setpos(1, cols/2)
         addstr("CTRL + C to stop")
         stdin.close
-        init_pair(2, COLOR_YELLOW, COLOR_BLUE)
+        init_pair(2, COLOR_BLACK, COLOR_YELLOW)
         attrs = color_pair(2)
         attron(attrs)
-        setpos(2, cols/2)
+        setpos(2, 1)
         stderr.each_line do |line|
           addstr(line)
           refresh
