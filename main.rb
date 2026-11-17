@@ -7,6 +7,7 @@ require "json"
 
 include Curses
 
+# Get streams from files (option => stream link)
 radios_file = (File.read('radios.json'))
 radios = JSON.parse(radios_file).merge({ "Exit" => nil })
 
@@ -22,28 +23,31 @@ options = radios.keys
 longes_word = options.sort_by { it.size }.last.size
 index = 0
 
-l1 = "     _   _           _   _"
-l2 = "    /   /             \\   \\ "
-l3 = "   (   (  (` (-o-) `)  )   )"
-l4 = "    \\   \\_ `  -+-  ` _/   /"
-l5 = "     \\_       -+-       _/"
-l6 = "              -+-"
-l7 = "            FFRADIO"
-setpos(1,1)
-addstr(l1)
-setpos(2,1)
-addstr(l2)
-setpos(3,1)
-addstr(l3)
-setpos(4,1)
-addstr(l4)
-setpos(5,1)
-addstr(l5)
-setpos(6,1)
-addstr(l6)
-setpos(8,1)
-addstr(l7)
-refresh
+def print_logo()
+  # ASCII logo
+  l1 = "     _   _           _   _"
+  l2 = "    /   /             \\   \\ "
+  l3 = "   (   (  (` (-o-) `)  )   )"
+  l4 = "    \\   \\_ `  -+-  ` _/   /"
+  l5 = "     \\_       -+-       _/"
+  l6 = "              -+-"
+  l7 = "            FFRADIO"
+  setpos(1,1)
+  addstr(l1)
+  setpos(2,1)
+  addstr(l2)
+  setpos(3,1)
+  addstr(l3)
+  setpos(4,1)
+  addstr(l4)
+  setpos(5,1)
+  addstr(l5)
+  setpos(6,1)
+  addstr(l6)
+  setpos(8,1)
+  addstr(l7)
+  refresh
+end
 
 # Create a window
 win = Window.new(options.size + 2, longes_word + 8, 9, 1) # height, width, start_y, start_x
@@ -53,6 +57,7 @@ loop do
   previous_handler = Signal.trap("INT") {}
 
   win.clear
+  print_logo
   win.box
   init_pair(1, COLOR_BLACK, COLOR_YELLOW)
   attrs = color_pair(1)
@@ -85,10 +90,11 @@ loop do
         setpos(1, cols/2)
         addstr("CTRL + C to stop")
         stdin.close
+        print_logo()
         init_pair(2, COLOR_BLACK, COLOR_YELLOW)
         attrs = color_pair(2)
         attron(attrs)
-        setpos(2, 1)
+        setpos(9, 1)
         stderr.each_line do |line|
           addstr(line)
           refresh
@@ -106,4 +112,3 @@ end
 
 # Clean up
 close_screen
-
