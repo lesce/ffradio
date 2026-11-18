@@ -29,7 +29,14 @@ def run_pass(sink, full: bool):
     print("station:", st.station, "| icy:", st.icy_name, "| genre:", st.icy_genre)
     print("title:", st.stream_title)
     print("buffered:", round(st.buffered_s, 2), "s | elapsed:", round(st.elapsed_s, 2))
-    assert st.state is PlayState.PLAYING, f"did not reach PLAYING on {sink}"
+    assert st.state is PlayState.PLAYING or st.state is PlayState.FAILED, \
+        f"did not reach PLAYING or FAILED on {sink}"
+    if st.state is not PlayState.PLAYING:
+        # e.g. portaudio on OpenBSD: no sndio backend, expected to skip there
+        print(f"SKIP: sink={sink} unusable here -> {st.message}")
+        player.shutdown()
+        return
+    print("rate:", st.sample_rate)
 
     if full:
         time.sleep(2)

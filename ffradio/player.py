@@ -377,6 +377,11 @@ class Player:
             # --- buffering pass on the same demux loop: prefill, then start
             self._buf.clear()
             sink = self._open_output()
+            if self._rate != rate:
+                # the sink device asked for a different rate than the stream
+                rate = self._rate
+                resampler = av.AudioResampler(
+                    format="flt", layout="stereo", rate=rate)
             prefill_target = int(_PREFILL_S * rate)
             state_did_start = False
 
@@ -438,11 +443,26 @@ class Player:
         from .audio import SinkError, create_sink
         try:
             sink = create_sink(self._rate, 2, self._fill, prefer=self._sink_pref)
+            # SDL: open the shared device (paused) NOW, so its final rate is
+            # known before the resampler is built. PortAudio has no prepare().
+            prep = getattr(sink, "prepare", None)
+            if prep is not None:
+                prep()
+            pr = getattr(sink, "pcm_rate", None)
+            if pr and pr != self._rate:
+                # device runs at a different rate than the stream; adopt it
+                self._rate = pr
         except SinkError:
             if self._rate != _FALLBACK_RATE:
                 # device refuses the stream's native rate; resample instead
                 self._rate = _FALLBACK_RATE
                 sink = create_sink(self._rate, 2, self._fill, prefer=self._sink_pref)
+                prep = getattr(sink, "prepare", None)
+                if prep is not None:
+                    prep()
+                pr = getattr(sink, "pcm_rate", None)
+                if pr and pr != self._rate:
+                    self._rate = pr
             else:
                 raise
         with self._sink_lock:

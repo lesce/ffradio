@@ -17,6 +17,7 @@ and falls through to the next candidate when one cannot be initialised
 from __future__ import annotations
 
 import sys
+import threading
 from typing import Callable
 
 import numpy as np
@@ -60,55 +61,129 @@ class PortAudioSink:
             pass
 
 
+# ---------------------------------------------------------------------------
+# SDL2 sink. The audio device is opened ONCE per process and only paused
+# between sessions: on some platform backends (notably OpenBSD's sndio)
+# repeatedly cycling SDL_Init/SDL_OpenAudioDevice/SDL_CloseAudioDevice inside
+# one process breaks, and the second station after a stop refuses to play.
+# Each SDLSink instance is a lightweight session: `start()` registers its
+# sample provider as active and unpauses the shared device; `stop()` pauses
+# only if that session is still the active one; `close()` never touches the
+# device itself.
+
+class _SDLGlobal:
+    """Process-wide SDL audio device shared by all SDLSink sessions."""
+
+    def __init__(self):
+        import ctypes
+        import sdl2
+        self.ctypes = ctypes
+        self.sdl2 = sdl2
+        if sdl2.SDL_InitSubSystem(sdl2.SDL_INIT_AUDIO) != 0:
+            raise SinkError(
+                f"SDL_Init(AUDIO): {sdl2.SDL_GetError().decode()}")
+        self.lock = threading.Lock()
+        self.dev = 0
+        self.rate = 0
+        self.channels = 0
+        self.cb_ref = None  # keep the C trampoline alive
+        self.active_id = 0
+        self.fills: dict[int, Callable[[int], np.ndarray]] = {}
+
+    def _tramp(self, _userdata, stream, length):
+        fill = self.fills.get(self.active_id)
+        if fill is None or length <= 0:
+            # no active session: keep the device fed with silence
+            self.ctypes.memset(stream, 0, length)
+            return
+        frames = length // (self.channels * 4)  # AUDIO_F32SYS = 4 B/sample
+        data = fill(frames).ravel()
+        n = min(data.nbytes, length)
+        self.ctypes.memmove(stream, data.ctypes.data, n)
+        if n < length:
+            rest = self.ctypes.cast(stream.value + n, self.ctypes.c_void_p)
+            self.ctypes.memset(rest, 0, length - n)
+
+    def acquire(self, rate: int, channels: int) -> None:
+        """Make sure the shared device exists (opened paused).
+
+        Once a device is open it is KEPT at its original spec: callers must
+        resample to `self.rate` if it differs from what they wanted. This
+        avoids ever re-cycling the device inside the process, which is what
+        breaks on some backends (sndio on OpenBSD).
+        """
+        with self.lock:
+            if self.dev:
+                return
+            self.cb_ref = self.sdl2.SDL_AudioCallback(self._tramp)
+            desired = self.sdl2.SDL_AudioSpec(rate, self.sdl2.AUDIO_F32SYS,
+                                              channels, 1024)
+            desired.callback = self.cb_ref
+            obtained = self.sdl2.SDL_AudioSpec(0, 0, 0, 0)
+            self.dev = self.sdl2.SDL_OpenAudioDevice(
+                None, 0, self.ctypes.byref(desired),
+                self.ctypes.byref(obtained), 0)
+            if not self.dev:
+                msg = self.sdl2.SDL_GetError().decode()
+                raise SinkError(f"SDL_OpenAudioDevice: {msg}")
+            self.rate = rate
+            self.channels = channels
+
+    def activate(self, sid: int, fill_fn) -> None:
+        with self.lock:
+            self.fills[sid] = fill_fn
+            self.active_id = sid
+            self.sdl2.SDL_PauseAudioDevice(self.dev, 0)
+
+    def deactivate(self, sid: int) -> None:
+        with self.lock:
+            self.fills.pop(sid, None)
+            if self.active_id == sid:
+                self.active_id = 0
+                self.sdl2.SDL_PauseAudioDevice(self.dev, 1)
+
+
+_SDL: _SDLGlobal | None = None
+_SDL_INIT_LOCK = threading.Lock()
+
+
 class SDLSink:
-    """SDL2 audio output (uses sndio on OpenBSD, CoreAudio on macOS)."""
+    """SDL2 audio output (uses sndio on OpenBSD, CoreAudio elsewhere)."""
 
     name = "sdl"
 
     def __init__(self, rate: int, channels: int,
                  fill_fn: Callable[[int], np.ndarray]):
-        import ctypes
-        import sdl2
-        self._ctypes = ctypes
-        self._sdl2 = sdl2
+        global _SDL
+        self._sid = id(self)
         self._fill_fn = fill_fn
-        err = sdl2.SDL_InitSubSystem(sdl2.SDL_INIT_AUDIO)
-        if err != 0:
-            raise SinkError(f"SDL_Init(AUDIO): {sdl2.SDL_GetError().decode()}")
+        self._rate = rate
+        self._channels = channels
+        self.pcm_rate = rate  # actual device rate, final after start()
+        if _SDL is None:
+            with _SDL_INIT_LOCK:
+                if _SDL is None:
+                    try:
+                        _SDL = _SDLGlobal()
+                    except Exception as exc:
+                        raise SinkError(f"sdl2: {exc}") from exc
 
-        # keep the trampoline alive for the lifetime of the C callback
-        def _tramp(_userdata, stream, length):
-            frames = length // (channels * 4)  # AUDIO_F32SYS
-            data = self._fill_fn(frames).ravel()
-            n = min(data.nbytes, length)
-            ctypes.memmove(stream, data.ctypes.data, n)
-
-        self._cb_ref = sdl2.SDL_AudioCallback(_tramp)
-        desired = sdl2.SDL_AudioSpec(rate, sdl2.AUDIO_F32SYS, channels, 1024)
-        desired.callback = self._cb_ref
-        obtained = sdl2.SDL_AudioSpec(0, 0, 0, 0)
-        # allow_changes=0: SDL converts internally, so `rate` is guaranteed.
-        self._dev = sdl2.SDL_OpenAudioDevice(
-            None, 0, ctypes.byref(desired), ctypes.byref(obtained), 0)
-        if not self._dev:
-            sdl2.SDL_QuitSubSystem(sdl2.SDL_INIT_AUDIO)
-            raise SinkError(f"SDL_OpenAudioDevice: {sdl2.SDL_GetError().decode()}")
-        self._started = False
+    def prepare(self) -> None:
+        """Open the shared device (paused) early, so `pcm_rate` is final
+        before the caller builds its resampler."""
+        _SDL.acquire(self._rate, self._channels)
+        self.pcm_rate = _SDL.rate
 
     def start(self) -> None:
-        self._sdl2.SDL_PauseAudioDevice(self._dev, 0)
-        self._started = True
+        self.prepare()
+        _SDL.activate(self._sid, self._fill_fn)
 
     def stop(self) -> None:
-        if self._started:
-            self._sdl2.SDL_PauseAudioDevice(self._dev, 1)
-            self._started = False
+        _SDL.deactivate(self._sid)
 
     def close(self) -> None:
-        if self._dev:
-            self._sdl2.SDL_CloseAudioDevice(self._dev)
-            self._dev = 0
-        self._sdl2.SDL_QuitSubSystem(self._sdl2.SDL_INIT_AUDIO)
+        # the device deliberately outlives sessions; unregister only
+        _SDL.deactivate(self._sid)
 
 
 def _candidates(prefer: str | None) -> list[str]:
