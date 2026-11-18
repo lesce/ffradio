@@ -40,8 +40,25 @@ The decoder pipeline is sink-agnostic (`ffradio/audio.py`, two backends):
 Pick with `--sink portaudio` / `--sink sdl` / `--sink auto` (default).
 The active backend is shown in the TUI's format line, e.g. `AAC · 44.1 kHz · 192 kbps · (sdl)`.
 
-On OpenBSD: `pkg_add ffmpeg sdl2` then `pip install -r requirements --user`
+On OpenBSD: `pkg_add ffmpeg sdl2`, then `pip install -r requirements --user`
 (wheels aren't published for OpenBSD — `av` and `numpy` compile from source).
+
+**OpenBSD build snag:** the ports' `ffmpeg` pkg-config files emit
+`-Wl,-rpath-link,…` flags that PyAV's build script rejects
+(`pkg-config returned flags we don't understand`). Shim pkg-config to
+filter them while building:
+
+```sh
+mkdir -p ~/bin
+printf '#!/bin/sh\nexec /usr/bin/pkg-config "$@" | sed -E "s/-Wl,-rpath-link,[^ ]*//g"\n' \
+    > ~/bin/pkg-config
+chmod +x ~/bin/pkg-config
+
+PATH="$HOME/bin:$PATH" .venv/bin/pip install -r requirements.txt
+```
+
+(The dropped flags are link-time hints for /usr/local and X11 rpaths, which
+are already in OpenBSD's default library search path — dropping them is safe.)
 
 ## Install & run
 
