@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+recordings/
+*.mka
+.DS_Store

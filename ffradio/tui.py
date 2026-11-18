@@ -1,0 +1,231 @@
+"""Curses interface: station menu + now-playing view.
+
+Design rules (the actual point of the rework):
+  * show only information that comes from the stream and is actionable —
+    live "now playing" title, station identity, technical format,
+    connection state, volume, recording indicator;
+  * no ffmpeg stderr spam (there is no subprocess at all now);
+  * every key that does something is listed in the footer.
+"""
+
+from __future__ import annotations
+
+import curses
+
+from .player import PlayState, Player
+
+LOGO = [
+    "     _   _           _   _",
+    "    /   /             \\   \\ ",
+    "   (   (  (` (-o-) `)  )   )",
+    "    \\   \\_ `  -+-  ` _/   /",
+    "     \\_       -+-       _/",
+    "              -+-",
+    "            FFRADIO",
+]
+
+MENU_KEYS = "↑/↓ (or j/k) select · ⏎ play · q quit"
+PLAYER_KEYS = "s stop · r record · m mute · +/− volume · ↑/↓ volume · n/p station · q quit"
+
+
+def _clip(text: str, width: int) -> str:
+    text = text or ""
+    if width <= 1:
+        return ""
+    if len(text) <= width:
+        return text
+    return text[: width - 1] + "…"
+
+
+def _mmss(seconds: float) -> str:
+    s = int(seconds)
+    if s >= 3600:
+        return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+    return f"{s // 60:02d}:{s % 60:02d}"
+
+
+def _init_colors() -> None:
+    try:
+        curses.use_default_colors()
+        bg = -1
+    except curses.error:
+        bg = curses.COLOR_BLACK
+    curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_YELLOW)  # selection
+    curses.init_pair(2, curses.COLOR_RED, bg)                     # REC/errors
+    curses.init_pair(3, curses.COLOR_CYAN, bg)                    # labels
+    curses.init_pair(4, curses.COLOR_GREEN, bg)                   # healthy state
+    curses.init_pair(5, curses.COLOR_YELLOW, bg)                  # logo
+    curses.init_pair(6, curses.COLOR_BLACK, curses.COLOR_WHITE)   # footer
+
+
+def _box(scr, y: int, x: int, h: int, w: int, title: str = "") -> int:
+    """Draw a box, return the row where content starts."""
+    scr.addstr(y, x, "┌" + "─" * (w - 2) + "┐")
+    for i in range(1, h - 1):
+        scr.addstr(y + i, x, "│" + " " * (w - 2) + "│")
+    scr.addstr(y + h - 1, x, "└" + "─" * (w - 2) + "┘")
+    if title:
+        scr.addstr(y, x + 2, f" {title} ")
+    return y + 1
+
+
+def draw_logo(scr, y: int, x: int) -> None:
+    for i, line in enumerate(LOGO):
+        scr.addstr(y + i, x, line, curses.color_pair(5) | curses.A_BOLD)
+
+
+def _fmt_elapsed(status) -> str:
+    return _mmss(status.elapsed_s)
+
+
+def _volume_bar(status, width: int) -> str:
+    filled = round(width * status.volume / 100)
+    return "[" + "█" * filled + "·" * (width - filled) + "]"
+
+
+def draw_player(scr, status) -> None:
+    h, w = scr.getmaxyx()
+    scr.erase()
+    draw_logo(scr, 0, (w - len(LOGO[0])) // 2)
+
+    box_w = min(w - 4, 64)
+    box_h = 12
+    x = max(2, (w - box_w) // 2)
+    y = len(LOGO) + 1
+    ty = _box(scr, y, x, box_h, box_w, "now playing")
+    inner_w = box_w - 4
+
+    state = status.state
+    rec_color = curses.color_pair(2) | curses.A_BLINK if status.recording else 0
+
+    def label(row, lab, text, attr=0):
+        scr.addstr(row, x + 2, _clip(lab.ljust(11), 11), curses.color_pair(3))
+        scr.addstr(row, x + 13, _clip(text, inner_w - 12), attr)
+
+    label(ty + 0, "station", status.station)
+    title = status.stream_title or "(radio silence so far…)"
+    label(ty + 1, "title", title, curses.A_BOLD)
+    station_line = " · ".join(
+        part for part in (status.icy_name, status.icy_genre) if part
+    )
+    label(ty + 2, "who", station_line)
+    tech = " · ".join(filter(None, [
+        status.codec,
+        f"{status.sample_rate / 1000:g} kHz" if status.sample_rate else "",
+        f"{status.bitrate_kbps} kbps" if status.bitrate_kbps else "",
+        f"({status.sink_backend})" if status.sink_backend else "",
+    ]))
+    label(ty + 3, "format", tech)
+    label(ty + 4, "elapsed", f"{_fmt_elapsed(status)}  (buffer {status.buffered_s:.1f} s)")
+    label(ty + 5, "volume",
+          f"{_volume_bar(status, inner_w - 26):{inner_w - 26}} "
+          f"{status.volume:>3d}%{'  MUTE' if status.muted else ''}")
+    state_msg = status.message or state.name.lower()
+    label(ty + 6, "state", state_msg,
+          curses.color_pair(4) if state is PlayState.PLAYING else curses.color_pair(2))
+    rec_text = f"● {status.rec_path}" if status.recording else "—"
+    label(ty + 7, "record", rec_text, rec_color)
+    if status.underruns:
+        scr.addstr(ty + 8, x + 2,
+                   _clip(f"({status.underruns} network hiccups this session)", inner_w),
+                   curses.color_pair(3))
+
+    footer = PLAYER_KEYS
+    scr.addstr(h - 1, max(0, (w - len(footer)) // 2), footer, curses.color_pair(6))
+    if status.error:
+        scr.addstr(h - 2, 3, _clip(f"last error: {status.error}", w - 6),
+                   curses.color_pair(2))
+    scr.refresh()
+
+
+def draw_menu(scr, names: list[str], index: int, status=None) -> None:
+    h, w = scr.getmaxyx()
+    scr.erase()
+    draw_logo(scr, 0, (w - len(LOGO[0])) // 2)
+
+    box_w = min(w - 4, max(24, max((len(n) for n in names), default=0) + 10))
+    box_h = len(names) + 4
+    x = max(2, (w - box_w) // 2)
+    y = len(LOGO) + 1
+    ty = _box(scr, y, x, box_h, box_w, "stations")
+    for i, name in enumerate(names):
+        scr.addstr(ty + i, x + 2, "  ")
+        if i == index:
+            scr.addstr(ty + i, x + 4, _clip(name, box_w - 8),
+                       curses.color_pair(1) | curses.A_BOLD)
+        else:
+            scr.addstr(ty + i, x + 4, _clip(name, box_w - 8))
+
+    if status and status.error and status.state is PlayState.FAILED:
+        scr.addstr(y + box_h + 1, x + 2,
+                   _clip(f"unable to play {status.station}: {status.error}", w - x - 4),
+                   curses.color_pair(2))
+
+    footer = MENU_KEYS
+    scr.addstr(h - 1, max(0, (w - len(footer)) // 2), footer, curses.color_pair(6))
+    scr.refresh()
+
+
+def run(radios: dict[str, str], record_dir: str, sink: str | None = None) -> None:
+    player = Player(record_dir=record_dir, sink=sink)
+    names = list(radios.keys())
+    curses.wrapper(_event_loop, player, names, radios)
+
+
+def _event_loop(scr, player: Player, names: list[str], radios: dict[str, str]) -> None:
+    curses.raw()  # Ctrl+C reaches us as a key, no traceback, no signal circus
+    scr.keypad(True)
+    _init_colors()
+
+    page = "menu"
+    index = 0
+
+    while True:
+        status = player.status()
+        if page == "player":
+            draw_player(scr, status)
+            if status.state in (PlayState.STOPPED, PlayState.FAILED):
+                page = "menu"  # connection died for good: back to the menu
+        else:
+            draw_menu(scr, names, index, status)
+
+        scr.timeout(200 if page == "player" else 400)
+        key = scr.getch()
+        if key == curses.KEY_RESIZE:
+            continue
+
+        if page == "menu":
+            if key in (ord("q"), 3, 27):
+                return
+            elif key in (curses.KEY_UP, ord("k")):
+                index = (index - 1) % len(names)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                index = (index + 1) % len(names)
+            elif key in (10, 13, curses.KEY_ENTER):
+                player.play(names[index], radios[names[index]])
+                page = "player"
+        else:  # player
+            if key in (ord("q"), 3):
+                player.stop()
+                return
+            elif key in (ord("s"), 27):
+                player.stop()
+                page = "menu"
+            elif key == ord("r"):
+                player.toggle_record()
+            elif key == ord("m"):
+                player.toggle_mute()
+            elif key in (ord("+"), ord("=")):
+                player.nudge_volume(+5)
+            elif key in (ord("-"), ord("_")):
+                player.nudge_volume(-5)
+            elif key == curses.KEY_UP:
+                player.nudge_volume(+5)
+            elif key == curses.KEY_DOWN:
+                player.nudge_volume(-5)
+            elif key == ord("n"):
+                index = (index + 1) % len(names)
+                player.play(names[index], radios[names[index]])
+            elif key == ord("p"):
+                index = (index - 1) % len(names)
+                player.play(names[index], radios[names[index]])
