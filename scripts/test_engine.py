@@ -4,8 +4,8 @@ import glob
 import os
 import time
 
-from ffradio.config import load_radios
-from ffradio.player import PlayState, Player
+from app.config import load_radios
+from app.player import PlayState, Player
 
 radios = load_radios()
 name, url = list(radios.items())[3]

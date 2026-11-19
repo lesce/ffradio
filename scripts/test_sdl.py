@@ -1,6 +1,6 @@
 import numpy as np, time, sys
 sys.path.insert(0, ".")
-from ffradio.audio import SDLSink, create_sink
+from app.audio import SDLSink, create_sink
 
 t = 0.0
 

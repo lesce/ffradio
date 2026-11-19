@@ -215,13 +215,9 @@ def _event_loop(scr, player: Player, names: list[str], radios: dict[str, str]) -
                 player.toggle_record()
             elif key == ord("m"):
                 player.toggle_mute()
-            elif key in (ord("+"), ord("=")):
+            elif key in (ord("+"), ord("="), curses.KEY_UP):
                 player.nudge_volume(+5)
-            elif key in (ord("-"), ord("_")):
-                player.nudge_volume(-5)
-            elif key == curses.KEY_UP:
-                player.nudge_volume(+5)
-            elif key == curses.KEY_DOWN:
+            elif key in (ord("-"), ord("_"), curses.KEY_DOWN):
                 player.nudge_volume(-5)
             elif key == ord("n"):
                 index = (index + 1) % len(names)

@@ -2,9 +2,9 @@
 import sys, time
 sys.path.insert(0, ".")
 
-from ffradio.config import load_radios
-from ffradio.player import PlayState, Player
-from ffradio.audio import SinkError, create_sink
+from app.config import load_radios
+from app.player import PlayState, Player
+from app.audio import SinkError, create_sink
 import numpy as np
 
 radios = load_radios()

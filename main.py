@@ -9,8 +9,8 @@ import os
 import sys
 import tempfile
 
-from ffradio import __version__
-from ffradio.config import ConfigError, load_radios
+from app import __version__
+from app.config import ConfigError, load_radios
 
 
 def main() -> None:
@@ -41,7 +41,7 @@ def main() -> None:
 
     record_dir = os.path.abspath(args.record_dir)
     sink = None if args.sink in (None, "auto") else args.sink
-    from ffradio.tui import run
+    from app.tui import run
     run(radios, record_dir, sink=sink)
 
 

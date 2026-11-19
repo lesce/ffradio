@@ -1,28 +1,8 @@
-"""Playback engine: libav demux/decode + CoreAudio output + recording.
+"""Decode radio streams and remux compressed packets for recording.
 
-Architecture
-------------
-The :class:`Player` owns one worker thread per station session. The worker:
-
-    connect (libavformat) -> demux packets -> decode (libavcodec)
-        -> resample to stereo float (libswresample) -> ring buffer
-        -> PortAudio/CoreAudio callback pulls samples
-
-The UI thread talks to the worker only through:
-    * a stop event and the buffer-close flag (controls), and
-    * an atomic status snapshot (information).
-
-That means *stop* is just a flag flip and a join: no subprocess is ever
-created, so there is no Ctrl+C-vs-subshell problem. Ctrl+C itself is
-left to the curses layer (which sees it as a key with ``raw()`` on).
-
-Recording taps the *compressed* packets before decoding and remuxes them
-with libavformat into a Matroska (.mka) file — no re-encoding, exact
-quality, and it survives the decoder entirely.
-
-Reconnection: any transport/decode failure (radio streams drop all the
-time) triggers an exponential-backoff reconnect while the user has not
-stopped. Recording continues into a new file segment per connection.
+The playback worker demuxes and decodes audio into a bounded buffer.
+The output callback pulls stereo float32 samples from that buffer, while
+the TUI reads immutable status snapshots and issues playback controls.
 """
 
 from __future__ import annotations
@@ -32,7 +12,7 @@ import os
 import re
 import threading
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import Enum, auto
 
 import av
@@ -202,8 +182,8 @@ class Player:
         self._record_dir = record_dir
         self._sink_pref = sink
         self._lock = threading.Lock()
-        self._fields = {f.name: getattr(Status(), f.name) for f in Status.__dataclass_fields__.values() if f.name not in ("state",)}
-        self._state = PlayState.IDLE
+        self._fields = asdict(Status())
+        self._state = self._fields.pop("state")
 
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
@@ -343,7 +323,7 @@ class Player:
 
     def _session(self, stop: threading.Event) -> bool:
         """One connection lifetime. Returns True when ended by user stop."""
-        from .audio import SinkError, create_sink
+        from .audio import SinkError
         container: av.container.InputContainer | None = None
         sink = None
         try:
@@ -374,7 +354,7 @@ class Player:
                     message="buffering…",
                 )
 
-            # --- buffering pass on the same demux loop: prefill, then start
+            # Fill the buffer before the output callback starts consuming it.
             self._buf.clear()
             sink = self._open_output()
             if self._rate != rate:
@@ -383,15 +363,15 @@ class Player:
                 resampler = av.AudioResampler(
                     format="flt", layout="stereo", rate=rate)
             prefill_target = int(_PREFILL_S * rate)
-            state_did_start = False
+            output_started = False
 
             for pkt in container.demux(stream):
                 if stop.is_set():
                     return True
-                # icy "now playing" arrives in container metadata over time
-                if opke := self._poll_icy(container):
-                    with self._lock:
-                        self._fields.update(opke)
+                # Icecast updates the title in the metadata as packets arrive.
+                stream_title = container.metadata.get("StreamTitle", "")
+                with self._lock:
+                    self._fields["stream_title"] = stream_title
 
                 self._recorder_tick(pkt, stream)
 
@@ -404,11 +384,11 @@ class Player:
                         pcm = rf.to_ndarray().reshape(-1, 2).astype(np.float32)
                         if pcm.shape[0] and not self._buf.put(pcm):
                             return True  # buffer closed => stopping
-                if not state_did_start and self._buf.frames() >= prefill_target:
+                if not output_started and self._buf.frames() >= prefill_target:
                     sink.start()
                     with self._lock:
                         self._set_state(state=PlayState.PLAYING, message="")
-                    state_did_start = True
+                    output_started = True
 
             # container ended gracefully (server closed): treat as drop
             return False
@@ -434,10 +414,6 @@ class Player:
                     container.close()
                 except Exception:
                     pass
-
-    def _poll_icy(self, container) -> dict:
-        md = dict(container.metadata)
-        return {"stream_title": md.get("StreamTitle", "")}
 
     def _open_output(self):
         from .audio import SinkError, create_sink

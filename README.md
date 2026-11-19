@@ -30,7 +30,7 @@ itself — PyAV is just the thinnest way there today.
 
 ## Platform notes (audio sinks)
 
-The decoder pipeline is sink-agnostic (`ffradio/audio.py`, two backends):
+The decoder pipeline is sink-agnostic (`app/audio.py`, two backends):
 
 | Sink | Uses | Default on | OpenBSD sound |
 |---|---|---|---|
@@ -40,8 +40,9 @@ The decoder pipeline is sink-agnostic (`ffradio/audio.py`, two backends):
 Pick with `--sink portaudio` / `--sink sdl` / `--sink auto` (default).
 The active backend is shown in the TUI's format line, e.g. `AAC · 44.1 kHz · 192 kbps · (sdl)`.
 
-On OpenBSD: `pkg_add ffmpeg sdl2`, then `pip install -r requirements --user`
-(wheels aren't published for OpenBSD — `av` and `numpy` compile from source).
+On OpenBSD, install the system dependencies with `pkg_add ffmpeg sdl2`, then
+create the virtual environment as shown below. The pip install builds `av`
+and `numpy` from source.
 
 **OpenBSD build snag:** the ports' `ffmpeg` pkg-config files emit
 `-Wl,-rpath-link,…` flags that PyAV's build script rejects
@@ -124,7 +125,7 @@ Only what comes from the stream and is actionable:
   libavformat into Matroska — exact quality, any codec, tiny overhead.
 - **Reconnect** with exponential backoff on any transport failure; if
   recording was active it continues into a new file segment.
-- Tuning knobs live at the top of [`ffradio/player.py`](ffradio/player.py)
+- Tuning knobs live at the top of [`app/player.py`](app/player.py)
   (buffer depth, prefill, retry count, fallback sample rate).
 
 ## Tests
