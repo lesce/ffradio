@@ -11,18 +11,83 @@ Design rules (the actual point of the rework):
 from __future__ import annotations
 
 import curses
+import time
+from itertools import zip_longest
 
 from .player import PlayState, Player
 
 LOGO = [
     "     _   _           _   _",
-    "    /   /             \\   \\ ",
+    "    /   /             \\   \\",
     "   (   (  (` (-o-) `)  )   )",
     "    \\   \\_ `  -+-  ` _/   /",
     "     \\_       -+-       _/",
     "              -+-",
     "            FFRADIO",
 ]
+
+# Each frame moves the visible wave farther from the antenna.
+LOGO_WAVE_FRAMES = (
+    (
+        "",
+        "",
+        "          (` (-o-) `)",
+        "           `  -+-  `",
+        "              -+-",
+    ),
+    (
+        "",
+        "          /         \\",
+        "         (   (-o-)   )",
+        "          \\   -+-   /",
+        "              -+-",
+    ),
+    (
+        "          _         _",
+        "         /           \\",
+        "        (    (-o-)    )",
+        "         \\    -+-    /",
+        "              -+-",
+    ),
+    (
+        "         _           _",
+        "        /             \\",
+        "       (     (-o-)     )",
+        "        \\_    -+-    _/",
+        "              -+-",
+    ),
+    (
+        "        _             _",
+        "       /               \\",
+        "      (      (-o-)      )",
+        "       \\      -+-      /",
+        "        _     -+-     _",
+    ),
+    (
+        "       _               _",
+        "      /                 \\",
+        "     (       (-o-)       )",
+        "      \\       -+-       /",
+        "       \\_     -+-     _/",
+    ),
+    (
+        "      _                 _",
+        "     /                   \\",
+        "    (        (-o-)        )",
+        "     \\        -+-        /",
+        "      \\_      -+-      _/",
+    ),
+    (
+        "     _                   _",
+        "    /                     \\",
+        "   (         (-o-)         )",
+        "    \\         -+-         /",
+        "     \\_       -+-       _/",
+    ),
+)
+LOGO_WIDTH = max(map(len, LOGO))
+LOGO_CYCLE_SECONDS = 3.0
+LOGO_FRAME_SECONDS = LOGO_CYCLE_SECONDS / len(LOGO_WAVE_FRAMES)
 
 MENU_KEYS = "↑/↓ (or j/k) select · ⏎ play · q quit"
 PLAYER_KEYS = "s stop · r record · m mute · +/− volume · ↑/↓ volume · n/p station · q quit"
@@ -69,9 +134,27 @@ def _box(scr, y: int, x: int, h: int, w: int, title: str = "") -> int:
     return y + 1
 
 
-def draw_logo(scr, y: int, x: int) -> None:
-    for i, line in enumerate(LOGO):
-        scr.addstr(y + i, x, line, curses.color_pair(5) | curses.A_BOLD)
+def draw_logo(scr, width: int, *, playing: bool = False) -> None:
+    lines = LOGO
+    if playing:
+        frame_count = len(LOGO_WAVE_FRAMES)
+        frame = int(time.monotonic() / LOGO_FRAME_SECONDS) % frame_count
+        first_wave = LOGO_WAVE_FRAMES[frame]
+        second_wave = LOGO_WAVE_FRAMES[(frame + frame_count // 2) % frame_count]
+        waves = [
+            "".join(
+                first if first != " " else second
+                for first, second in zip_longest(first_row, second_row, fillvalue=" ")
+            )
+            for first_row, second_row in zip(first_wave, second_wave)
+        ]
+        lines = (*waves, *LOGO[len(first_wave):])
+
+    x = (width - LOGO_WIDTH) // 2
+    style = curses.color_pair(5) | curses.A_BOLD
+    for row, line in enumerate(lines):
+        if line:
+            scr.addstr(row, x, line, style)
 
 
 def _fmt_elapsed(status) -> str:
@@ -86,7 +169,7 @@ def _volume_bar(status, width: int) -> str:
 def draw_player(scr, status) -> None:
     h, w = scr.getmaxyx()
     scr.erase()
-    draw_logo(scr, 0, (w - len(LOGO[0])) // 2)
+    draw_logo(scr, w, playing=status.state is PlayState.PLAYING)
 
     box_w = min(w - 4, 64)
     box_h = 12
@@ -141,7 +224,7 @@ def draw_player(scr, status) -> None:
 def draw_menu(scr, names: list[str], index: int, status=None) -> None:
     h, w = scr.getmaxyx()
     scr.erase()
-    draw_logo(scr, 0, (w - len(LOGO[0])) // 2)
+    draw_logo(scr, w)
 
     box_w = min(w - 4, max(24, max((len(n) for n in names), default=0) + 10))
     box_h = len(names) + 4
@@ -189,7 +272,10 @@ def _event_loop(scr, player: Player, names: list[str], radios: dict[str, str]) -
         else:
             draw_menu(scr, names, index, status)
 
-        scr.timeout(200 if page == "player" else 400)
+        if page == "player":
+            scr.timeout(100 if status.state is PlayState.PLAYING else 200)
+        else:
+            scr.timeout(400)
         key = scr.getch()
         if key == curses.KEY_RESIZE:
             continue
