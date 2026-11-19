@@ -4,11 +4,6 @@ A terminal icecast/radio player built **directly on the FFmpeg libraries**
 (`libavformat` / `libavcodec` / `libswresample` via [PyAV](https://github.com/pyav-org/pyav)),
 with output straight to CoreAudio (`sounddevice`) — no `ffplay` subprocess.
 
-## Why the rewrite
-
-The original version ([`main.rb`](main.rb)) was a curses wrapper around
-`ffplay`. That had a structural flaw worth fixing properly:
-
 | | v1 (main.rb) | v2 (this) |
 |---|---|---|
 | Playback | `ffplay` subprocess | libav decode in-process |
@@ -18,15 +13,6 @@ The original version ([`main.rb`](main.rb)) was a curses wrapper around
 | Info shown | raw ffmpeg stderr spam | only actionable stream info |
 | Failure handling | dies silently / hangs | auto-reconnect with backoff, status shown in TUI |
 
-## Language note
-
-Using the FFmpeg *libraries* (not the CLI) means FFmpeg binding quality per
-language decides the options. Rust was the classic answer but has no bindings
-for FFmpeg 9 yet (and no toolchain was present); Go's bindings unverified for
-9; C means reimplementing a TUI from scratch. **Python + PyAV** ships wheels
-that bundle the exact FFmpeg in use (9.0.2), decodes at C speed, and keeps a
-tiny dependency list. Sonically and API-wise you're still talking to FFmpeg
-itself — PyAV is just the thinnest way there today.
 
 ## Platform notes (audio sinks)
 
