@@ -11,6 +11,7 @@ import datetime
 import os
 import re
 import threading
+import time
 from collections import deque
 from dataclasses import asdict, dataclass
 from enum import Enum, auto
@@ -45,6 +46,29 @@ _PREFILL_S = 0.35  # wait for this much audio before opening the output device
 _BUFFER_S = 1.5  # ring buffer capacity (backpressure on the network read)
 _MAX_RETRIES = 6
 _FALLBACK_RATE = 48000  # used if the audio device rejects the stream rate
+
+_TITLE_POLL_S = 0.5
+_STREAM_TITLE_LINE = re.compile(r"^ {4}StreamTitle[ \t]*:([^\r\n]*)", re.I | re.M)
+_FORMAT_LOG_LOCK = threading.Lock()
+
+
+def _read_stream_title(container: av.container.InputContainer) -> str | None:
+    """Return the current ICY title, or None if no title is present."""
+    # PyAV snapshots container.metadata at open. dumps_format reads FFmpeg's
+    # live metadata and captures it through PyAV's process-wide log settings.
+    with _FORMAT_LOG_LOCK:
+        level = av.logging.get_level()
+        if level is None or level < av.logging.INFO:
+            av.logging.set_level(av.logging.INFO)
+            try:
+                format_dump = container.dumps_format()
+            finally:
+                av.logging.set_level(level)
+        else:
+            format_dump = container.dumps_format()
+
+    match = _STREAM_TITLE_LINE.search(format_dump)
+    return match[1].strip() if match else None
 
 
 @dataclass(frozen=True)
@@ -329,7 +353,8 @@ class Player:
         try:
             with self._lock:
                 self._set_state(state=PlayState.CONNECTING, message="connecting…")
-            container = av.open(self._url, options=_HTTP_OPTIONS)
+            url = self._url
+            container = av.open(url, options=_HTTP_OPTIONS)
             streams = [s for s in container.streams if isinstance(s, av.AudioStream)]
             if not streams:
                 raise av.FFmpegError("no audio stream in source")
@@ -340,6 +365,9 @@ class Player:
             resampler = av.AudioResampler(format="flt", layout="stereo", rate=rate)
 
             md = dict(container.metadata)
+            stream_title = md.get("StreamTitle", "")
+            poll_title = url.lower().startswith(("http://", "https://"))
+            next_title_poll = time.monotonic()
             bitrate = cc.bit_rate or int(md.get("Icy-Br") or md.get("bitrate") or 0)
             with self._lock:
                 self._set_state(
@@ -350,7 +378,7 @@ class Player:
                     icy_name=md.get("Icy-Name", ""),
                     icy_genre=md.get("Icy-Genre", ""),
                     icy_description=md.get("Icy-Description", ""),
-                    stream_title=md.get("StreamTitle", ""),
+                    stream_title=stream_title,
                     message="buffering…",
                 )
 
@@ -368,10 +396,13 @@ class Player:
             for pkt in container.demux(stream):
                 if stop.is_set():
                     return True
-                # Icecast updates the title in the metadata as packets arrive.
-                stream_title = container.metadata.get("StreamTitle", "")
-                with self._lock:
-                    self._fields["stream_title"] = stream_title
+                if poll_title and (now := time.monotonic()) >= next_title_poll:
+                    next_title_poll = now + _TITLE_POLL_S
+                    title = _read_stream_title(container)
+                    if title is not None and title != stream_title:
+                        stream_title = title
+                        with self._lock:
+                            self._fields["stream_title"] = stream_title
 
                 self._recorder_tick(pkt, stream)
 
