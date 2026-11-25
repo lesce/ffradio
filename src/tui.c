@@ -335,7 +335,8 @@ int run_tui(Player *player, const Station *stations, size_t count, VisualizerMod
     colors();
 
     enum { FOCUS_IN = KEY_MAX + 1, FOCUS_OUT };
-    bool track_focus = visualizer && visualizer_mode == VISUALIZER_ITERM && getenv("TMUX") &&
+    bool iterm_tmux = visualizer && visualizer_mode == VISUALIZER_ITERM && getenv("TMUX");
+    bool track_focus = iterm_tmux &&
         define_key("\033[I", FOCUS_IN) == OK && define_key("\033[O", FOCUS_OUT) == OK;
     if (track_focus) {
         fputs("\033[?1004h", stdout);
@@ -355,6 +356,8 @@ int run_tui(Player *player, const Station *stations, size_t count, VisualizerMod
 
         bool inline_logo = !skull && show_logo(playing_view) &&
             (focused ? visualizer_ready(visualizer) : previous_inline_logo);
+        if (!inline_logo)
+            visualizer_update(visualizer, false, 0, 0, 0, 0);
         if (inline_logo != previous_inline_logo)
             clearok(screen, TRUE);
         previous_inline_logo = inline_logo;
@@ -363,19 +366,21 @@ int run_tui(Player *player, const Station *stations, size_t count, VisualizerMod
             draw_player(&stations[index], &status, skull, inline_logo);
         else
             draw_menu(stations, count, index, &status, skull, inline_logo);
-        if (track_focus)
-            move(0, 0);
+        if (iterm_tmux)
+            move(1, COLS / 2);
         refresh();
         int row, col;
         getyx(screen, row, col);
-        if (focused || !inline_logo)
+        if (focused && inline_logo)
             visualizer_update(visualizer, status.state == PLAYING,
                               inline_logo ? LOGO_HEIGHT - 1 : 0, COLS, row, col);
-        timeout(!focused ? 400 : inline_logo && status.state == PLAYING ? 50 :
-                playing_view ? 100 : 400);
+        timeout(!focused ? 400 : iterm_tmux ? 200 :
+                inline_logo && status.state == PLAYING ? 50 : playing_view ? 100 : 400);
 
         int key = getch();
         if (track_focus && (key == FOCUS_IN || key == FOCUS_OUT)) {
+            if (!focused && key == FOCUS_IN)
+                visualizer_update(visualizer, false, 0, 0, 0, 0);
             focused = key == FOCUS_IN;
             continue;
         }

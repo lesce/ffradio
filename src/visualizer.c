@@ -2,7 +2,10 @@
 
 #include <SDL.h>
 #include <errno.h>
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
 #include <libavutil/base64.h>
+#include <libavutil/mem.h>
 #include <libavutil/random_seed.h>
 #include <libavutil/time.h>
 #include <poll.h>
@@ -26,6 +29,8 @@ struct Visualizer {
     SDL_Renderer *renderer;
     unsigned char *compressed;
     char *encoded;
+    char *encoded_gif;
+    int gif_size;
     unsigned image;
     int rows;
     int cols;
@@ -35,11 +40,13 @@ struct Visualizer {
     int64_t geometry_checked;
     int pane_row;
     int pane_col;
+    int image_width;
     bool pane_visible;
     bool tmux;
     bool tmux_direct;
     bool playing;
     bool visible;
+    bool gif_visible;
 };
 
 static void color(SDL_Renderer *renderer, Uint32 rgb)
@@ -136,6 +143,111 @@ static void draw_wave(SDL_Renderer *renderer, unsigned phase)
         rect(renderer, CENTER - distance - 1, EMITTER_Y + dy, 2, 1, rgb);
         rect(renderer, CENTER + distance, EMITTER_Y + dy, 2, 1, rgb);
     }
+}
+
+static void render_scene(SDL_Renderer *renderer, bool playing, unsigned phase)
+{
+    draw_landscape(renderer);
+    if (playing) {
+        draw_wave(renderer, (phase + 1500) % 3000);
+        draw_wave(renderer, phase);
+    }
+    draw_antenna(renderer, playing);
+    SDL_RenderPresent(renderer);
+}
+
+static bool encode_gif(Visualizer *visualizer)
+{
+    const AVCodec *encoder = avcodec_find_encoder(AV_CODEC_ID_GIF);
+    AVCodecContext *codec = encoder ? avcodec_alloc_context3(encoder) : NULL;
+    AVFormatContext *format = NULL;
+    AVFrame *frame = av_frame_alloc();
+    AVPacket *packet = av_packet_alloc();
+    uint8_t *gif = NULL;
+    bool ok = false;
+
+    if (!codec || !frame || !packet ||
+        avformat_alloc_output_context2(&format, NULL, "gif", NULL) < 0)
+        goto done;
+    codec->width = WIDTH;
+    codec->height = HEIGHT;
+    codec->pix_fmt = AV_PIX_FMT_PAL8;
+    codec->time_base = (AVRational){1, 100};
+    codec->framerate = (AVRational){8, 1};
+    if (avcodec_open2(codec, encoder, NULL) < 0)
+        goto done;
+    AVStream *stream = avformat_new_stream(format, NULL);
+    if (!stream || avcodec_parameters_from_context(stream->codecpar, codec) < 0)
+        goto done;
+    stream->time_base = codec->time_base;
+    if (avio_open_dyn_buf(&format->pb) < 0)
+        goto done;
+    if (avformat_write_header(format, NULL) < 0)
+        goto done;
+
+    frame->width = WIDTH;
+    frame->height = HEIGHT;
+    frame->format = codec->pix_fmt;
+    if (av_frame_get_buffer(frame, 0) < 0)
+        goto done;
+
+    // Include all wave colors in the GIF's first palette.
+    uint32_t palette[256] = {0xffffc278, 0xffe18e63, 0xff916284};
+    size_t colors = 3;
+    for (int i = 0; i < TMUX_DIRECT_FRAMES; i++) {
+        render_scene(visualizer->renderer, true, (unsigned)i * 3000 / TMUX_DIRECT_FRAMES);
+        if (av_frame_make_writable(frame) < 0 || SDL_LockSurface(visualizer->surface) != 0)
+            goto done;
+        for (int y = 0; y < HEIGHT; y++) {
+            const uint8_t *pixel = (const uint8_t *)visualizer->surface->pixels +
+                y * visualizer->surface->pitch;
+            uint8_t *index = frame->data[0] + y * frame->linesize[0];
+            for (int x = 0; x < WIDTH; x++, pixel += 3) {
+                uint32_t rgb = 0xff000000U | (uint32_t)pixel[0] << 16 |
+                    (uint32_t)pixel[1] << 8 | pixel[2];
+                size_t color = 0;
+                while (color < colors && palette[color] != rgb)
+                    color++;
+                if (color == colors && colors < 256)
+                    palette[colors++] = rgb;
+                index[x] = color < 256 ? (uint8_t)color : 0;
+            }
+        }
+        SDL_UnlockSurface(visualizer->surface);
+        memcpy(frame->data[1], palette, sizeof(palette));
+        frame->pts = i * 300 / TMUX_DIRECT_FRAMES;
+        if (avcodec_send_frame(codec, frame) < 0 || avcodec_receive_packet(codec, packet) < 0)
+            goto done;
+        packet->duration = (i + 1) * 300 / TMUX_DIRECT_FRAMES - frame->pts;
+        av_packet_rescale_ts(packet, codec->time_base, stream->time_base);
+        packet->stream_index = stream->index;
+        int error = av_write_frame(format, packet);
+        av_packet_unref(packet);
+        if (error < 0)
+            goto done;
+    }
+    if (av_write_trailer(format) < 0)
+        goto done;
+    int size = avio_close_dyn_buf(format->pb, &gif);
+    format->pb = NULL;
+    if (size <= 0)
+        goto done;
+    visualizer->encoded_gif = malloc(AV_BASE64_SIZE(size));
+    if (visualizer->encoded_gif &&
+        av_base64_encode(visualizer->encoded_gif, AV_BASE64_SIZE(size), gif, size)) {
+        visualizer->gif_size = size;
+        ok = true;
+    }
+
+done:
+    if (format && format->pb)
+        avio_close_dyn_buf(format->pb, &gif);
+    av_free(gif);
+    avformat_free_context(format);
+    av_packet_free(&packet);
+    av_frame_free(&frame);
+    avcodec_free_context(&codec);
+    return ok;
 }
 
 static bool supports_graphics(void)
@@ -242,9 +354,21 @@ static void place_tmux_image(unsigned image, int row, int col, int width, int ro
 static void hide_image(Visualizer *visualizer)
 {
     if (visualizer->visible) {
-        begin_graphics(visualizer->tmux, visualizer->tmux);
-        printf("a=d,d=I,i=%u,q=2;", visualizer->image);
-        end_graphics(visualizer->tmux, visualizer->tmux);
+        if (visualizer->gif_visible) {
+            if (visualizer->pane_visible) {
+                int col = visualizer->pane_col + (visualizer->cols - visualizer->image_width) / 2;
+                fputs("\033Ptmux;\033\0337", stdout);
+                for (int row = 0; row < visualizer->rows; row++)
+                    printf("\033\033[%d;%dH%*s", visualizer->pane_row + row + 1,
+                           col + 1, visualizer->image_width, "");
+                fputs("\033\0338\033\\", stdout);
+            }
+            visualizer->gif_visible = false;
+        } else {
+            begin_graphics(visualizer->tmux, visualizer->tmux);
+            printf("a=d,d=I,i=%u,q=2;", visualizer->image);
+            end_graphics(visualizer->tmux, visualizer->tmux);
+        }
         if (visualizer->tmux_direct)
             fputs("\033[?25l", stdout);
         fflush(stdout);
@@ -297,6 +421,8 @@ Visualizer *visualizer_open(bool force_iterm)
         visualizer_close(visualizer);
         return NULL;
     }
+    if (visualizer->tmux_direct && !encode_gif(visualizer))
+        fputs("visualizer: GIF encoding unavailable; using a still image in iTerm2\n", stderr);
     return visualizer;
 }
 
@@ -424,6 +550,19 @@ static bool send_image(Visualizer *visualizer, int rows, int cols, int width,
     return true;
 }
 
+static void send_gif(Visualizer *visualizer, int rows, int cols, int width)
+{
+    int col = visualizer->pane_col + (cols - width) / 2;
+    // iTerm2 animates the GIF itself, so tmux only forwards this once.
+    printf("\033Ptmux;\033\0337\033\033[?25l\033\033[%d;%dH"
+           "\033\033]1337;File=inline=1;size=%d;width=%d;height=%d:%s\007"
+           "\033\0338\033\\\033[?25l",
+           visualizer->pane_row + 1, col + 1, visualizer->gif_size,
+           width, rows, visualizer->encoded_gif);
+    fflush(stdout);
+    visualizer->gif_visible = true;
+}
+
 void visualizer_update(Visualizer *visualizer, bool playing, int rows, int cols,
                        int cursor_row, int cursor_col)
 {
@@ -439,12 +578,13 @@ void visualizer_update(Visualizer *visualizer, bool playing, int rows, int cols,
     if (playing && !visualizer->playing)
         visualizer->playing_since = now;
     visualizer->playing = playing;
-    int frame_count = visualizer->tmux_direct ? TMUX_DIRECT_FRAMES : CYCLE_FRAMES;
-    int frame = playing ?
-        (int)(((now - visualizer->playing_since) % CYCLE_US) * frame_count / CYCLE_US) : -1;
+    bool use_gif = visualizer->tmux_direct && playing && visualizer->gif_size > 0;
+    int frame = !playing ? -1 : visualizer->tmux_direct ? 0 :
+        (int)(((now - visualizer->playing_since) % CYCLE_US) * CYCLE_FRAMES / CYCLE_US);
     bool place = !visualizer->visible || rows != visualizer->rows || cols != visualizer->cols;
     // An idle pane may have been redrawn by a newly attached terminal.
-    bool refresh_idle = visualizer->tmux && !playing && now - visualizer->last_sent >= 1000000;
+    bool refresh_idle = visualizer->tmux && !visualizer->tmux_direct && !playing &&
+        now - visualizer->last_sent >= 1000000;
     if (!place && frame == visualizer->frame && !refresh_idle)
         return;
 
@@ -464,22 +604,23 @@ void visualizer_update(Visualizer *visualizer, bool playing, int rows, int cols,
     if (visualizer->tmux && width > max_width)
         width = max_width;
 
-    draw_landscape(visualizer->renderer);
-    if (playing) {
-        unsigned phase = (unsigned)frame * 3000 / frame_count;
-        draw_wave(visualizer->renderer, (phase + 1500) % 3000);
-        draw_wave(visualizer->renderer, phase);
+    if (visualizer->tmux_direct && visualizer->visible &&
+        (place || visualizer->gif_visible != use_gif))
+        hide_image(visualizer);
+    if (use_gif) {
+        send_gif(visualizer, rows, cols, width);
+    } else {
+        render_scene(visualizer->renderer, playing, frame < 0 ? 0 :
+                     (unsigned)frame * 3000 / CYCLE_FRAMES);
+        if (!send_image(visualizer, rows, cols, width, place, cursor_row, cursor_col))
+            return;
     }
-    draw_antenna(visualizer->renderer, playing);
-    SDL_RenderPresent(visualizer->renderer);
-
-    if (send_image(visualizer, rows, cols, width, place, cursor_row, cursor_col)) {
-        visualizer->visible = true;
-        visualizer->frame = frame;
-        visualizer->rows = rows;
-        visualizer->cols = cols;
-        visualizer->last_sent = now;
-    }
+    visualizer->visible = true;
+    visualizer->frame = frame;
+    visualizer->rows = rows;
+    visualizer->cols = cols;
+    visualizer->image_width = width;
+    visualizer->last_sent = now;
 }
 
 void visualizer_close(Visualizer *visualizer)
@@ -493,5 +634,6 @@ void visualizer_close(Visualizer *visualizer)
         SDL_FreeSurface(visualizer->surface);
     free(visualizer->compressed);
     free(visualizer->encoded);
+    free(visualizer->encoded_gif);
     free(visualizer);
 }

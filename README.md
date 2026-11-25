@@ -70,7 +70,8 @@ LC_CTYPE=en_US.UTF-8 ./ffradio --visualizer
 ```
 
 In iTerm2 use `./ffradio --visualizer=iterm2` inside tmux. This places the
-image directly over the active pane and avoids visible placeholder marks.
+image directly over the active pane. During playback, ffradio sends a looping
+GIF that iTerm2 animates locally.
 Use one attached tmux client and a normal attach session. If the client
 cannot show the image at the pane's coordinates, ffradio shows the
 terminal logo.
