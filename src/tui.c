@@ -29,18 +29,24 @@ static const char antenna[PIXEL_ROWS][ANTENNA_WIDTH + 1] = {
     "#########",
 };
 
-static const char *const skull_head[] = {
-    "    .-\"\"\"\"-.",
-    "   /        \\",
-    "  |  ()  ()  |",
-    "  |     ^    |",
+static const char *const crossbones[] = {
+    "o\\               /o",
+    "  \\             /",
+    "   \\           /",
+    "    \\         /",
+    "   /           \\",
+    "o_/             \\_o",
 };
 
-static const char *const skull_jaws[][2] = {
-    {"   \\_ |||| _/", "     '----'"},
-    {"   \\_ vvvv _/", "     |____|"},
-    {"   \\_ vvvv _/", "    \\_    _/"},
-    {"   \\_ vvvv _/", "     |____|"},
+static const char *const crossbones_side[] = {
+    "oo", " |", " |", " |", " |", "oo",
+};
+
+static const char *const skull_faces[][5] = {
+    {" .------.", "/ X    O \\", "|    ^   |", " \\_||||_/", "   '---'"},
+    {"   .---.", "  /    O\\", "  |     _)", "   \\_|||", "     '--'"},
+    {" .------.", "/        \\", "|        |", " \\______/", "   '---'"},
+    {"  .---.", " /O    \\", "(_     |", " |||_/ ", " '--'"},
 };
 
 static int least(int a, int b)
@@ -145,13 +151,21 @@ static void draw_logo(bool skull, bool playing)
         return;
     int style = COLOR_PAIR(5) | A_BOLD;
     if (skull) {
-        int x = (COLS - 14) / 2;
-        for (size_t row = 0; row < sizeof(skull_head) / sizeof(skull_head[0]); row++)
-            text_at((int)row, x, 14, skull_head[row], style);
-        size_t jaw = playing ? (size_t)(av_gettime_relative() / 200000) % 4 : 0;
-        text_at(4, x, 14, skull_jaws[jaw][0], style);
-        text_at(5, x, 14, skull_jaws[jaw][1], style);
-        text_at(6, x + 4, 10, "FFRADIO", style);
+        int x = (COLS - 19) / 2;
+        size_t phase = playing ? (size_t)(av_gettime_relative() / 750000) % 4 : 0;
+        const char *const *bones = phase % 2 ? crossbones_side : crossbones;
+        int bone_x = x + (phase == 1 ? 4 : phase == 3 ? 13 : 0);
+        if (phase != 2)
+            for (size_t row = 0; row < sizeof(crossbones) / sizeof(crossbones[0]); row++)
+                text_at((int)row, bone_x, 19, bones[row], style);
+        for (size_t row = 0; row < sizeof(skull_faces[0]) / sizeof(skull_faces[0][0]); row++)
+            text_at((int)row, x + 4, 11, skull_faces[phase][row], style);
+        if (phase == 2)
+            for (size_t row = 0; row < sizeof(crossbones) / sizeof(crossbones[0]); row++)
+                for (int col = 0; bones[row][col]; col++)
+                    if (bones[row][col] != ' ')
+                        mvaddch((int)row, bone_x + col, (chtype)bones[row][col] | style);
+        text_at(LOGO_HEIGHT - 1, (COLS - 7) / 2, 7, "FFRADIO", style);
         return;
     }
 
@@ -354,10 +368,10 @@ int run_tui(Player *player, const Station *stations, size_t count, VisualizerMod
         if (status.state == FAILED || status.state == STOPPED)
             playing_view = false;
 
-        bool inline_logo = !skull && show_logo(playing_view) &&
+        bool inline_logo = show_logo(playing_view) &&
             (focused ? visualizer_ready(visualizer) : previous_inline_logo);
         if (!inline_logo)
-            visualizer_update(visualizer, false, 0, 0, 0, 0);
+            visualizer_update(visualizer, false, false, 0, 0, 0, 0);
         if (inline_logo != previous_inline_logo)
             clearok(screen, TRUE);
         previous_inline_logo = inline_logo;
@@ -372,7 +386,7 @@ int run_tui(Player *player, const Station *stations, size_t count, VisualizerMod
         int row, col;
         getyx(screen, row, col);
         if (focused && inline_logo)
-            visualizer_update(visualizer, status.state == PLAYING,
+            visualizer_update(visualizer, status.state == PLAYING, skull,
                               inline_logo ? LOGO_HEIGHT - 1 : 0, COLS, row, col);
         timeout(!focused ? 400 : iterm_tmux ? 200 :
                 inline_logo && status.state == PLAYING ? 50 : playing_view ? 100 : 400);
@@ -380,12 +394,12 @@ int run_tui(Player *player, const Station *stations, size_t count, VisualizerMod
         int key = getch();
         if (track_focus && (key == FOCUS_IN || key == FOCUS_OUT)) {
             if (!focused && key == FOCUS_IN)
-                visualizer_update(visualizer, false, 0, 0, 0, 0);
+                visualizer_update(visualizer, false, false, 0, 0, 0, 0);
             focused = key == FOCUS_IN;
             continue;
         }
         if (key == KEY_RESIZE) {
-            visualizer_update(visualizer, false, 0, 0, 0, 0);
+            visualizer_update(visualizer, false, false, 0, 0, 0, 0);
             clearok(screen, TRUE);
             continue;
         }

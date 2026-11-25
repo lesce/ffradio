@@ -47,7 +47,7 @@ builds use SDL2.
 The optional visualizer draws a pixel-art satellite dish inside the terminal.
 During playback, the dish sends two pulses diagonally into the sky. Run the
 visualizer directly in Kitty, Ghostty, or iTerm2 3.6+. Press `l` to switch
-between the dish and the skull.
+between the dish and the pirate skull and crossbones.
 
 ### SSH
 
@@ -110,7 +110,7 @@ across station switches until the app exits.
 Recording copies the original compressed packets into `recordings/*.mka`.
 If the stream drops, playback retries with backoff and an active recording
 starts a new file when the connection resumes. During playback, the pixel-art
-antenna emits two expanding waves and the skull opens and closes its jaw.
+antenna emits two expanding waves and the skull and crossbones turn together.
 
 ## Tests
 

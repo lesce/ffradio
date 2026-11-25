@@ -8,6 +8,7 @@
 #include <libavutil/mem.h>
 #include <libavutil/random_seed.h>
 #include <libavutil/time.h>
+#include <math.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,8 +30,8 @@ struct Visualizer {
     SDL_Renderer *renderer;
     unsigned char *compressed;
     char *encoded;
-    char *encoded_gif;
-    int gif_size;
+    char *encoded_gif[2];
+    int gif_size[2];
     unsigned image;
     int rows;
     int cols;
@@ -47,6 +48,7 @@ struct Visualizer {
     bool playing;
     bool visible;
     bool gif_visible;
+    bool skull;
 };
 
 static void color(SDL_Renderer *renderer, Uint32 rgb)
@@ -72,11 +74,6 @@ static void draw_sky(SDL_Renderer *renderer)
     rect(renderer, 0, 0, WIDTH, HEIGHT, 0x000000);
     for (size_t i = 0; i < sizeof(stars) / sizeof(stars[0]); i++)
         rect(renderer, stars[i].x, stars[i].y, 1, 1, 0x6883a3);
-
-    rect(renderer, 148, 20, 14, 10, 0xe8c994);
-    rect(renderer, 150, 18, 10, 14, 0xe8c994);
-    rect(renderer, 153, 24, 3, 2, 0xc5a775);
-    rect(renderer, 149, 27, 2, 2, 0xc5a775);
 }
 
 // The dish's local axis points diagonally up and right. Cross is along its rim.
@@ -161,18 +158,95 @@ static void draw_wave(SDL_Renderer *renderer, unsigned phase)
     }
 }
 
-static void render_scene(SDL_Renderer *renderer, bool playing, unsigned phase)
+static const Uint32 skull_colors[] = {
+    0x4d4644, 0x82736a, 0xbaaa95, 0xe8dac0, 0xfff3db,
+    0x161522, 0x302733, 0xd3a34c
+};
+
+static void draw_bone(SDL_Renderer *renderer, SDL_Point a, SDL_Point b)
+{
+    for (int offset = -3; offset <= 3; offset++) {
+        Uint32 rgb = skull_colors[offset == -3 || offset == 3 ? 1 : offset < 0 ? 3 : 2];
+        dish_line(renderer, (SDL_Point){a.x, a.y + offset},
+                  (SDL_Point){b.x, b.y + offset}, rgb);
+    }
+    SDL_Point ends[] = {a, b};
+    for (size_t i = 0; i < sizeof(ends) / sizeof(ends[0]); i++) {
+        int x = ends[i].x, y = ends[i].y;
+        rect(renderer, x - 5, y - 7, 8, 6, skull_colors[1]);
+        rect(renderer, x - 3, y, 8, 6, skull_colors[1]);
+        rect(renderer, x - 4, y - 6, 6, 5, skull_colors[3]);
+        rect(renderer, x - 2, y + 1, 6, 4, skull_colors[2]);
+    }
+}
+
+static void draw_crossbones(SDL_Renderer *renderer, double cosine, double sine)
+{
+    // The bones sit behind the skull in the same rotating coordinate system.
+    int left = 96 + (int)lround(-45 * cosine - 24 * sine);
+    int right = 96 + (int)lround(45 * cosine - 24 * sine);
+    draw_bone(renderer, (SDL_Point){left, 37}, (SDL_Point){right, 78});
+    draw_bone(renderer, (SDL_Point){left, 78}, (SDL_Point){right, 37});
+}
+
+static void draw_skull(SDL_Renderer *renderer, unsigned phase)
+{
+    double angle = phase * (6.283185307179586 / 3000.0);
+    double cosine = cos(angle), sine = sin(angle);
+    if (cosine >= 0)
+        draw_crossbones(renderer, cosine, sine);
+    for (int y = 21; y <= 83; y += 2) {
+        double vertical = (y - 45) / 25.0;
+        double radius = y <= 57 ? 29 * sqrt(1 - vertical * vertical) :
+            y <= 67 ? 25 - (y - 57) * 0.5 : 17 - (y - 67) * 0.23;
+        for (int x = -28; x <= 28; x += 2) {
+            double across = x / radius;
+            if (fabs(across) > 1)
+                continue;
+            double depth = sqrt(1 - across * across);
+            double face_x = across * cosine - depth * sine;
+            double face_z = across * sine + depth * cosine;
+            int shade = across < -0.78 || (y >= 79 && face_z <= 0) ? 1 :
+                across < -0.4 ? 2 : across > 0.35 && y < 45 ? 4 : 3;
+            if (fabs(across) > 0.94 || y == 83)
+                shade = 0;
+            if (face_z > 0.34) {
+                double eye_x = (fabs(face_x) - 0.40) / 0.25;
+                double eye_y = (y - 47) / 7.0;
+                if (eye_x * eye_x + eye_y * eye_y < 1)
+                    shade = face_x < 0 ? 5 : 6;
+                if (face_x < 0.4 && fabs(y - (43 + 8 * face_x)) <= 1.2)
+                    shade = 5;
+                if (y >= 53 && y <= 61 && fabs(face_x) < (y - 50) * 0.022)
+                    shade = 5;
+                if (y >= 67 && y <= 75 && fabs(face_x) <= 0.67) {
+                    int tooth = (int)((face_x + 0.7) * 26);
+                    shade = y == 71 || tooth % 6 < 2 ? 5 : tooth / 6 == 3 ? 7 : 4;
+                }
+            }
+            rect(renderer, 96 + x, y, 2, 2, skull_colors[shade]);
+        }
+    }
+    if (cosine < 0)
+        draw_crossbones(renderer, cosine, sine);
+}
+
+static void render_scene(SDL_Renderer *renderer, bool playing, unsigned phase, bool skull)
 {
     draw_sky(renderer);
-    if (playing) {
-        draw_wave(renderer, (phase + 1500) % 3000);
-        draw_wave(renderer, phase);
+    if (skull) {
+        draw_skull(renderer, playing ? phase : 0);
+    } else {
+        if (playing) {
+            draw_wave(renderer, (phase + 1500) % 3000);
+            draw_wave(renderer, phase);
+        }
+        draw_dish(renderer, playing);
     }
-    draw_dish(renderer, playing);
     SDL_RenderPresent(renderer);
 }
 
-static bool encode_gif(Visualizer *visualizer)
+static bool encode_gif(Visualizer *visualizer, bool skull)
 {
     const AVCodec *encoder = avcodec_find_encoder(AV_CODEC_ID_GIF);
     AVCodecContext *codec = encoder ? avcodec_alloc_context3(encoder) : NULL;
@@ -210,8 +284,11 @@ static bool encode_gif(Visualizer *visualizer)
     // Include all wave colors in the GIF's first palette.
     uint32_t palette[256] = {0xffffc278, 0xffe18e63, 0xff916284};
     size_t colors = 3;
+    if (skull)
+        for (size_t i = 0; i < sizeof(skull_colors) / sizeof(skull_colors[0]); i++)
+            palette[colors++] = 0xff000000U | skull_colors[i];
     for (int i = 0; i < TMUX_DIRECT_FRAMES; i++) {
-        render_scene(visualizer->renderer, true, (unsigned)i * 3000 / TMUX_DIRECT_FRAMES);
+        render_scene(visualizer->renderer, true, (unsigned)i * 3000 / TMUX_DIRECT_FRAMES, skull);
         if (av_frame_make_writable(frame) < 0 || SDL_LockSurface(visualizer->surface) != 0)
             goto done;
         for (int y = 0; y < HEIGHT; y++) {
@@ -248,10 +325,10 @@ static bool encode_gif(Visualizer *visualizer)
     format->pb = NULL;
     if (size <= 0)
         goto done;
-    visualizer->encoded_gif = malloc(AV_BASE64_SIZE(size));
-    if (visualizer->encoded_gif &&
-        av_base64_encode(visualizer->encoded_gif, AV_BASE64_SIZE(size), gif, size)) {
-        visualizer->gif_size = size;
+    visualizer->encoded_gif[skull] = malloc(AV_BASE64_SIZE(size));
+    if (visualizer->encoded_gif[skull] &&
+        av_base64_encode(visualizer->encoded_gif[skull], AV_BASE64_SIZE(size), gif, size)) {
+        visualizer->gif_size[skull] = size;
         ok = true;
     }
 
@@ -437,8 +514,12 @@ Visualizer *visualizer_open(bool force_iterm)
         visualizer_close(visualizer);
         return NULL;
     }
-    if (visualizer->tmux_direct && !encode_gif(visualizer))
-        fputs("visualizer: GIF encoding unavailable; using a still image in iTerm2\n", stderr);
+    if (visualizer->tmux_direct) {
+        bool dish_ready = encode_gif(visualizer, false);
+        bool skull_ready = encode_gif(visualizer, true);
+        if (!dish_ready || !skull_ready)
+            fputs("visualizer: GIF encoding unavailable; using a still image in iTerm2\n", stderr);
+    }
     return visualizer;
 }
 
@@ -566,20 +647,20 @@ static bool send_image(Visualizer *visualizer, int rows, int cols, int width,
     return true;
 }
 
-static void send_gif(Visualizer *visualizer, int rows, int cols, int width)
+static void send_gif(Visualizer *visualizer, bool skull, int rows, int cols, int width)
 {
     int col = visualizer->pane_col + (cols - width) / 2;
     // iTerm2 animates the GIF itself, so tmux only forwards this once.
     printf("\033Ptmux;\033\0337\033\033[?25l\033\033[%d;%dH"
            "\033\033]1337;File=inline=1;size=%d;width=%d;height=%d:%s\007"
            "\033\0338\033\\\033[?25l",
-           visualizer->pane_row + 1, col + 1, visualizer->gif_size,
-           width, rows, visualizer->encoded_gif);
+           visualizer->pane_row + 1, col + 1, visualizer->gif_size[skull],
+           width, rows, visualizer->encoded_gif[skull]);
     fflush(stdout);
     visualizer->gif_visible = true;
 }
 
-void visualizer_update(Visualizer *visualizer, bool playing, int rows, int cols,
+void visualizer_update(Visualizer *visualizer, bool playing, bool skull, int rows, int cols,
                        int cursor_row, int cursor_col)
 {
     if (!visualizer)
@@ -591,17 +672,18 @@ void visualizer_update(Visualizer *visualizer, bool playing, int rows, int cols,
     }
 
     int64_t now = av_gettime_relative();
-    if (playing && !visualizer->playing)
+    bool scene_changed = skull != visualizer->skull;
+    if (playing && (!visualizer->playing || scene_changed))
         visualizer->playing_since = now;
     visualizer->playing = playing;
-    bool use_gif = visualizer->tmux_direct && playing && visualizer->gif_size > 0;
+    bool use_gif = visualizer->tmux_direct && playing && visualizer->gif_size[skull] > 0;
     int frame = !playing ? -1 : visualizer->tmux_direct ? 0 :
         (int)(((now - visualizer->playing_since) % CYCLE_US) * CYCLE_FRAMES / CYCLE_US);
     bool place = !visualizer->visible || rows != visualizer->rows || cols != visualizer->cols;
     // An idle pane may have been redrawn by a newly attached terminal.
     bool refresh_idle = visualizer->tmux && !visualizer->tmux_direct && !playing &&
         now - visualizer->last_sent >= 1000000;
-    if (!place && frame == visualizer->frame && !refresh_idle)
+    if (!place && !scene_changed && frame == visualizer->frame && !refresh_idle)
         return;
 
     struct winsize window;
@@ -621,17 +703,18 @@ void visualizer_update(Visualizer *visualizer, bool playing, int rows, int cols,
         width = max_width;
 
     if (visualizer->tmux_direct && visualizer->visible &&
-        (place || visualizer->gif_visible != use_gif))
+        (place || scene_changed || visualizer->gif_visible != use_gif))
         hide_image(visualizer);
     if (use_gif) {
-        send_gif(visualizer, rows, cols, width);
+        send_gif(visualizer, skull, rows, cols, width);
     } else {
         render_scene(visualizer->renderer, playing, frame < 0 ? 0 :
-                     (unsigned)frame * 3000 / CYCLE_FRAMES);
+                     (unsigned)frame * 3000 / CYCLE_FRAMES, skull);
         if (!send_image(visualizer, rows, cols, width, place, cursor_row, cursor_col))
             return;
     }
     visualizer->visible = true;
+    visualizer->skull = skull;
     visualizer->frame = frame;
     visualizer->rows = rows;
     visualizer->cols = cols;
@@ -650,6 +733,7 @@ void visualizer_close(Visualizer *visualizer)
         SDL_FreeSurface(visualizer->surface);
     free(visualizer->compressed);
     free(visualizer->encoded);
-    free(visualizer->encoded_gif);
+    free(visualizer->encoded_gif[0]);
+    free(visualizer->encoded_gif[1]);
     free(visualizer);
 }

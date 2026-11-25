@@ -21,7 +21,7 @@ COMPILE = set -e; \
 all: ffradio
 
 ffradio: $(SOURCES) src/radio.h src/visualizer.h Makefile
-	@$(COMPILE) $(SOURCES) $(LDFLAGS) $$libs $$curses -lz $(LDLIBS) -o $@
+	@$(COMPILE) $(SOURCES) $(LDFLAGS) $$libs $$curses -lz -lm $(LDLIBS) -o $@
 
 player-smoke: tests/player_smoke.c src/player.c src/radio.h Makefile
 	@$(COMPILE) -Isrc tests/player_smoke.c src/player.c $(LDFLAGS) $$libs $(LDLIBS) -o $@
