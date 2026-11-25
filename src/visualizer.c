@@ -14,7 +14,8 @@
 
 enum {
     WIDTH = 192, HEIGHT = 108, CENTER = WIDTH / 2, EMITTER_Y = 38,
-    CYCLE_US = 3000000, CYCLE_FRAMES = 38
+    CYCLE_US = 3000000, CYCLE_FRAMES = 38,
+    PALETTE_START = 16, PALETTE_SIZE = 256
 };
 
 struct Visualizer {
@@ -202,8 +203,13 @@ Visualizer *visualizer_open(void)
     if (!visualizer)
         return NULL;
     visualizer->tmux = tmux;
-    // Virtual placements encode their image ID in a cell's RGB foreground.
-    visualizer->image = 0x010000U | (av_get_random_seed() & 0xfeffffU);
+    // Use an indexed foreground and a third placeholder mark through tmux.
+    // iTerm2 often advertises xterm-256color over SSH, even with RGB support.
+    unsigned seed = av_get_random_seed();
+    unsigned palette_colors = PALETTE_SIZE - PALETTE_START;
+    visualizer->image = tmux ?
+        ((seed / palette_colors % 32) << 24) | (PALETTE_START + seed % palette_colors) :
+        0x010000U | (seed & 0xfeffffU);
     visualizer->surface = SDL_CreateRGBSurfaceWithFormat(0, WIDTH, HEIGHT, 24,
                                                         SDL_PIXELFORMAT_RGB24);
     if (visualizer->surface)
@@ -236,11 +242,11 @@ static const unsigned short cell_offsets[] = {
 static void send_placeholders(unsigned image, int rows, int col, int width)
 {
     for (int row = 0; row < rows; row++) {
-        printf("\033[%d;%dH\033[38;2;%u;%u;%um", row + 1, col + 1,
-               (image >> 16) & 255, (image >> 8) & 255, image & 255);
+        printf("\033[%d;%dH\033[38;5;%um", row + 1, col + 1, image & 255);
         for (int x = 0; x < width; x++)
-            printf("%lc%lc%lc", (wint_t)L'\U0010eeee',
-                   (wint_t)cell_offsets[row], (wint_t)cell_offsets[x]);
+            printf("%lc%lc%lc%lc", (wint_t)L'\U0010eeee',
+                   (wint_t)cell_offsets[row], (wint_t)cell_offsets[x],
+                   (wint_t)cell_offsets[image >> 24]);
         fputs("\033[39m", stdout);
     }
 }
@@ -272,9 +278,11 @@ static bool send_image(Visualizer *visualizer, int rows, int cols, int width,
         int more = remaining > chunk_size;
         begin_graphics(visualizer);
         if (offset == 0) {
-            printf("a=T,q=2,f=24,o=z,s=%d,v=%d,i=%u,p=1,c=%d,r=%d,%s,m=%d;",
-                   WIDTH, HEIGHT, visualizer->image, width, rows,
-                   visualizer->tmux ? "U=1" : "C=1", more);
+            printf("a=%c,q=2,f=24,o=z,s=%d,v=%d,i=%u",
+                   visualizer->tmux ? 't' : 'T', WIDTH, HEIGHT, visualizer->image);
+            if (!visualizer->tmux)
+                printf(",p=1,c=%d,r=%d,C=1", width, rows);
+            printf(",m=%d;", more);
         } else {
             printf("m=%d;", more);
         }
@@ -282,8 +290,13 @@ static bool send_image(Visualizer *visualizer, int rows, int cols, int width,
         end_graphics(visualizer);
     }
     // Let tmux position the image cells so split panes can move or be clipped.
-    if (visualizer->tmux && place)
-        send_placeholders(visualizer->image, rows, col, width);
+    if (visualizer->tmux) {
+        begin_graphics(visualizer);
+        printf("a=p,q=2,i=%u,p=1,U=1,c=%d,r=%d;", visualizer->image, width, rows);
+        end_graphics(visualizer);
+        if (place)
+            send_placeholders(visualizer->image, rows, col, width);
+    }
     if (!visualizer->tmux || place)
         printf("\033[%d;%dH", cursor_row + 1, cursor_col + 1);
     fflush(stdout);

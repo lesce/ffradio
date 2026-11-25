@@ -50,8 +50,10 @@ Press `l` to switch between the antenna scene and the skull.
 
 ### SSH and tmux
 
-Use Kitty or a recent Ghostty as your local terminal, then connect with
-`ssh -t` and open tmux on the remote host. Inside the pane that will run the
+Use a current iTerm2, Kitty, or Ghostty as your local terminal, then connect
+with `ssh -t` and open tmux on the remote host. In iTerm2, use a regular
+terminal session and regular tmux attach, since this setup forwards graphics
+through the terminal's escape sequences. Inside the pane that will run the
 player, enable passthrough and start ffradio:
 
 ```sh
@@ -59,14 +61,7 @@ tmux set-option -p allow-passthrough on
 LC_CTYPE=en_US.UTF-8 ./ffradio --visualizer
 ```
 
-The remote host needs a UTF-8 locale, and tmux needs to preserve RGB colors
-for the local terminal. If tmux does not detect RGB support, add the matching
-client terminal name to the remote `~/.tmux.conf` and reattach:
-
-```tmux
-set -as terminal-features ",xterm-kitty:RGB,xterm-ghostty:RGB"
-```
-
+The remote host needs a UTF-8 locale and tmux needs 256-color support.
 The visualizer uses the Kitty protocol's Unicode placeholders to keep the
 image within the pane. Ffradio falls back to its terminal logo when passthrough
 is disabled. One tmux layer is supported.
