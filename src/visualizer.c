@@ -19,7 +19,7 @@
 #include <zlib.h>
 
 enum {
-    WIDTH = 192, HEIGHT = 108, CENTER = WIDTH / 2, EMITTER_Y = 38,
+    WIDTH = 192, HEIGHT = 108, DISH_X = 82, DISH_Y = 63, FEED = 26,
     CYCLE_US = 3000000, CYCLE_FRAMES = 38, TMUX_DIRECT_FRAMES = 24,
     PALETTE_START = 16, PALETTE_SIZE = 256
 };
@@ -61,98 +61,114 @@ static void rect(SDL_Renderer *renderer, int x, int y, int width, int height, Ui
     SDL_RenderFillRect(renderer, &area);
 }
 
-static void ridge(SDL_Renderer *renderer, const int heights[WIDTH / 8 + 1], Uint32 rgb)
+static void draw_sky(SDL_Renderer *renderer)
 {
-    color(renderer, rgb);
-    for (int x = 0; x < WIDTH; x++) {
-        int segment = x / 8;
-        int step = x % 8;
-        int y = (heights[segment] * (8 - step) + heights[segment + 1] * step) / 8;
-        SDL_RenderDrawLine(renderer, x, y, x, HEIGHT - 1);
-    }
-}
-
-static void draw_landscape(SDL_Renderer *renderer)
-{
-    static const int far_ridge[WIDTH / 8 + 1] = {
-        79, 73, 62, 65, 75, 70, 66, 71, 80, 75, 72, 77, 83,
-        73, 63, 67, 74, 69, 58, 67, 78, 74, 66, 62, 68
-    };
-    static const int near_ridge[WIDTH / 8 + 1] = {
-        89, 86, 82, 85, 88, 91, 88, 87, 90, 92, 88, 81, 80,
-        83, 88, 92, 91, 87, 84, 89, 83, 80, 84, 89, 90
-    };
     static const SDL_Point stars[] = {
         {13, 22}, {23, 44}, {27, 10}, {41, 19}, {52, 30}, {61, 13}, {70, 52},
         {83, 8}, {98, 18}, {108, 9}, {121, 21}, {132, 48}, {138, 12},
         {158, 10}, {170, 35}, {178, 17}, {184, 48}
     };
 
-    rect(renderer, 0, 0, WIDTH, HEIGHT, 0x11162a);
-    rect(renderer, 0, 33, WIDTH, 30, 0x19213b);
-    rect(renderer, 0, 63, WIDTH, 21, 0x253050);
-    color(renderer, 0x6883a3);
-    SDL_RenderDrawPoints(renderer, stars, (int)(sizeof(stars) / sizeof(stars[0])));
+    rect(renderer, 0, 0, WIDTH, HEIGHT, 0x000000);
+    for (size_t i = 0; i < sizeof(stars) / sizeof(stars[0]); i++)
+        rect(renderer, stars[i].x, stars[i].y, 1, 1, 0x6883a3);
 
     rect(renderer, 148, 20, 14, 10, 0xe8c994);
     rect(renderer, 150, 18, 10, 14, 0xe8c994);
     rect(renderer, 153, 24, 3, 2, 0xc5a775);
     rect(renderer, 149, 27, 2, 2, 0xc5a775);
-
-    ridge(renderer, far_ridge, 0x344661);
-    ridge(renderer, near_ridge, 0x202d47);
-    rect(renderer, 0, 96, WIDTH, 12, 0x131d32);
-    rect(renderer, CENTER - 21, 98, 43, 2, 0x0b1120);
 }
 
-static void draw_antenna(SDL_Renderer *renderer, bool playing)
+// The dish's local axis points diagonally up and right. Cross is along its rim.
+static SDL_Point dish_point(int axis, int cross)
 {
-    const Uint32 shadow = 0x10182a;
-    const Uint32 frame = 0x8ea6b3;
-    const Uint32 highlight = 0xdbe1ce;
-    for (int y = EMITTER_Y + 4; y <= 96; y++) {
-        int spread = 2 + (y - EMITTER_Y - 4) / 6;
-        rect(renderer, CENTER - spread, y, 3, 1, shadow);
-        rect(renderer, CENTER + spread - 1, y, 3, 1, shadow);
-        rect(renderer, CENTER - spread, y, 1, 1, highlight);
-        rect(renderer, CENTER + spread, y, 1, 1, frame);
+    return (SDL_Point){
+        DISH_X + (axis + cross) * 181 / 256,
+        DISH_Y + (cross - axis) * 181 / 256
+    };
+}
+
+static void dish_line(SDL_Renderer *renderer, SDL_Point a, SDL_Point b, Uint32 rgb)
+{
+    color(renderer, rgb);
+    int dx = abs(b.x - a.x);
+    int dy = -abs(b.y - a.y);
+    int step_x = a.x < b.x ? 1 : -1;
+    int step_y = a.y < b.y ? 1 : -1;
+    int error = dx + dy;
+    for (;;) {
+        SDL_Rect pixel = {a.x, a.y, 1, 1};
+        SDL_RenderFillRect(renderer, &pixel);
+        if (a.x == b.x && a.y == b.y)
+            break;
+        int difference = 2 * error;
+        if (difference >= dy) {
+            error += dy;
+            a.x += step_x;
+        }
+        if (difference <= dx) {
+            error += dx;
+            a.y += step_y;
+        }
     }
-    for (int y = 50; y < 94; y += 10) {
-        int top = 2 + (y - EMITTER_Y - 4) / 6;
-        int bottom = top + 1;
-        color(renderer, frame);
-        SDL_RenderDrawLine(renderer, CENTER - top, y, CENTER + bottom, y + 8);
-        SDL_RenderDrawLine(renderer, CENTER + top, y, CENTER - bottom, y + 8);
-        SDL_RenderDrawLine(renderer, CENTER - bottom, y + 8, CENTER + bottom, y + 8);
+}
+
+static void draw_dish(SDL_Renderer *renderer, bool playing)
+{
+    const Uint32 shadow = 0x202d47;
+    const Uint32 rim = 0xdbe1ce;
+    const Uint32 metal = 0x8ea6b3;
+    const Uint32 brace = 0x526d83;
+    SDL_Point feed = dish_point(FEED, 0);
+    SDL_Point pivot = dish_point(-4, 1);
+
+    rect(renderer, 69, 94, 36, 4, shadow);
+    rect(renderer, 72, 93, 30, 3, brace);
+    rect(renderer, 77, 75, 7, 18, shadow);
+    rect(renderer, 77, 75, 2, 18, metal);
+    dish_line(renderer, (SDL_Point){81, 91}, (SDL_Point){96, 73}, brace);
+    dish_line(renderer, (SDL_Point){80, 79}, pivot, metal);
+
+    // Fill the reflector between its parabolic back and the plane of the rim.
+    for (int cross = -25; cross <= 25; cross++) {
+        int depth = cross * cross / 49;
+        dish_line(renderer, dish_point(depth - 4, cross), dish_point(13, cross), shadow);
+        dish_line(renderer, dish_point(depth - 2, cross), dish_point(12, cross),
+                  cross < -10 ? metal : cross <= 8 ? 0xa6bcc4 : brace);
+        SDL_Point edge = dish_point(depth - 2, cross);
+        rect(renderer, edge.x, edge.y, 1, 1, rim);
     }
-    rect(renderer, CENTER - 12, 94, 25, 3, frame);
-    rect(renderer, CENTER - 15, 97, 31, 2, 0x526d83);
-    rect(renderer, CENTER - 4, EMITTER_Y - 2, 9, 5, shadow);
-    rect(renderer, CENTER - 2, EMITTER_Y - 4, 5, 9, shadow);
-    rect(renderer, CENTER - 3, EMITTER_Y - 1, 7, 3, playing ? 0xffc06f : 0xa58265);
-    rect(renderer, CENTER - 1, EMITTER_Y - 3, 3, 5, playing ? 0xfff1be : 0xccaa7a);
+    dish_line(renderer, dish_point(13, -25), dish_point(13, 25), metal);
+    dish_line(renderer, dish_point(7, -18), feed, shadow);
+    dish_line(renderer, dish_point(7, 18), feed, brace);
+    dish_line(renderer, pivot, feed, rim);
+    rect(renderer, feed.x - 3, feed.y - 2, 6, 5, shadow);
+    rect(renderer, feed.x - 2, feed.y - 2, 4, 3, playing ? 0xffc06f : 0xa58265);
+    rect(renderer, feed.x, feed.y - 2, 2, 1, playing ? 0xfff1be : 0xccaa7a);
 }
 
 static void draw_wave(SDL_Renderer *renderer, unsigned phase)
 {
-    int radius = 9 + (int)(phase * 48 / 3000);
-    int height = 4 + radius / 3;
+    int distance = 7 + (int)(phase * 39 / 3000);
+    int span = 4 + distance / 3;
     Uint32 rgb = phase < 1000 ? 0xffc278 : phase < 2000 ? 0xe18e63 : 0x916284;
-    for (int dy = -height; dy <= height; dy++) {
-        int distance = radius - dy * dy / (height + 2) / 2;
-        rect(renderer, CENTER - distance - 1, EMITTER_Y + dy, 2, 1, rgb);
-        rect(renderer, CENTER + distance, EMITTER_Y + dy, 2, 1, rgb);
+    for (int cross = -span; cross < span; cross++) {
+        int next = cross + 1;
+        SDL_Point a = dish_point(FEED + distance - cross * cross / (span * 2), cross);
+        SDL_Point b = dish_point(FEED + distance - next * next / (span * 2), next);
+        dish_line(renderer, a, b, rgb);
+        rect(renderer, a.x + 1, a.y, 1, 1, rgb);
     }
 }
 
 static void render_scene(SDL_Renderer *renderer, bool playing, unsigned phase)
 {
-    draw_landscape(renderer);
+    draw_sky(renderer);
     if (playing) {
         draw_wave(renderer, (phase + 1500) % 3000);
         draw_wave(renderer, phase);
     }
-    draw_antenna(renderer, playing);
+    draw_dish(renderer, playing);
     SDL_RenderPresent(renderer);
 }
 

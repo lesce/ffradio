@@ -44,9 +44,10 @@ builds use SDL2.
 ./ffradio --visualizer
 ```
 
-The optional visualizer draws the pixel-art scene inside the terminal using
-the Kitty graphics protocol. Run it directly in Kitty, Ghostty, or iTerm2 3.6+.
-Press `l` to switch between the antenna scene and the skull.
+The optional visualizer draws a pixel-art satellite dish inside the terminal.
+During playback, the dish sends two pulses diagonally into the sky. Run the
+visualizer directly in Kitty, Ghostty, or iTerm2 3.6+. Press `l` to switch
+between the dish and the skull.
 
 ### SSH
 
