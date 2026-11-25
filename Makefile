@@ -2,7 +2,7 @@ CC ?= cc
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O2
 PACKAGES = libavformat libavcodec libavutil libswresample sdl2 json-c
-SOURCES = src/main.c src/tui.c src/player.c
+SOURCES = src/main.c src/tui.c src/player.c src/visualizer.c
 
 COMPILE = set -e; \
 	packages="$(PACKAGES)"; \
@@ -20,8 +20,8 @@ COMPILE = set -e; \
 
 all: ffradio
 
-ffradio: $(SOURCES) src/radio.h Makefile
-	@$(COMPILE) $(SOURCES) $(LDFLAGS) $$libs $$curses $(LDLIBS) -o $@
+ffradio: $(SOURCES) src/radio.h src/visualizer.h Makefile
+	@$(COMPILE) $(SOURCES) $(LDFLAGS) $$libs $$curses -lz $(LDLIBS) -o $@
 
 player-smoke: tests/player_smoke.c src/player.c src/radio.h Makefile
 	@$(COMPILE) -Isrc tests/player_smoke.c src/player.c $(LDFLAGS) $$libs $(LDLIBS) -o $@

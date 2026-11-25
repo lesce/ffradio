@@ -6,7 +6,7 @@ decoding and lossless remuxing to Matroska, and curses for the terminal UI.
 ## Build and run
 
 The build needs a C11 compiler, make, pkg-config, ncurses, FFmpeg 5.1 or later,
-SDL2 and json-c.
+SDL2, json-c and zlib.
 
 ### OpenBSD
 
@@ -41,7 +41,35 @@ builds use SDL2.
 ./ffradio path/to/radios.json
 ./ffradio --record-dir ~/Music/ff
 ./ffradio --sink auto
+./ffradio --visualizer
 ```
+
+The optional visualizer draws the pixel-art scene inside the terminal using
+the Kitty graphics protocol. Run it directly in Kitty, Ghostty, or iTerm2 3.6+.
+Press `l` to switch between the antenna scene and the skull.
+
+### SSH and tmux
+
+Use Kitty or a recent Ghostty as your local terminal, then connect with
+`ssh -t` and open tmux on the remote host. Inside the pane that will run the
+player, enable passthrough and start ffradio:
+
+```sh
+tmux set-option -p allow-passthrough on
+LC_CTYPE=en_US.UTF-8 ./ffradio --visualizer
+```
+
+The remote host needs a UTF-8 locale, and tmux needs to preserve RGB colors
+for the local terminal. If tmux does not detect RGB support, add the matching
+client terminal name to the remote `~/.tmux.conf` and reattach:
+
+```tmux
+set -as terminal-features ",xterm-kitty:RGB,xterm-ghostty:RGB"
+```
+
+The visualizer uses the Kitty protocol's Unicode placeholders to keep the
+image within the pane. Ffradio falls back to its terminal logo when passthrough
+is disabled. One tmux layer is supported.
 
 The station file is a JSON object mapping station names to stream URLs.
 By default, the player looks for `radios.json` next to the executable.
@@ -68,8 +96,8 @@ across station switches until the app exits.
 
 Recording copies the original compressed packets into `recordings/*.mka`.
 If the stream drops, playback retries with backoff and an active recording
-starts a new file when the connection resumes. Both logos animate during
-playback.
+starts a new file when the connection resumes. During playback, the pixel-art
+antenna emits two expanding waves and the skull opens and closes its jaw.
 
 ## Tests
 

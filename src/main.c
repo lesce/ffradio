@@ -13,7 +13,7 @@
 
 static void usage(FILE *out)
 {
-    fputs("usage: ffradio [--record-dir DIR] [--sink auto|sdl|portaudio] [stations.json]\n"
+    fputs("usage: ffradio [--visualizer] [--record-dir DIR] [--sink auto|sdl|portaudio] [stations.json]\n"
           "       ffradio --help | --version\n", out);
 }
 
@@ -133,6 +133,7 @@ int main(int argc, char **argv)
     const char *station_path = NULL;
     const char *record_dir = "recordings";
     Sink preference = SINK_AUTO;
+    bool show_visualizer = false;
     bool parse_options = true;
     for (int i = 1; i < argc; i++) {
         if (parse_options && strcmp(argv[i], "--") == 0) {
@@ -144,6 +145,8 @@ int main(int argc, char **argv)
         } else if (parse_options && strcmp(argv[i], "--version") == 0) {
             puts("ffradio 2.0.0");
             return 0;
+        } else if (parse_options && strcmp(argv[i], "--visualizer") == 0) {
+            show_visualizer = true;
         } else if (parse_options && strcmp(argv[i], "--record-dir") == 0 && i + 1 < argc) {
             record_dir = argv[++i];
         } else if (parse_options && strcmp(argv[i], "--sink") == 0 && i + 1 < argc) {
@@ -192,7 +195,7 @@ int main(int argc, char **argv)
     Player *player = player_create(record_dir, preference);
     int result = 1;
     if (player) {
-        result = run_tui(player, stations, count);
+        result = run_tui(player, stations, count, show_visualizer);
         player_destroy(player);
     } else {
         fputs("could not initialize player\n", stderr);

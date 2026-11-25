@@ -46,6 +46,6 @@ void player_status(Player *player, Status *status);
 void player_adjust_volume(Player *player, int delta);
 void player_toggle_mute(Player *player);
 void player_toggle_record(Player *player);
-int run_tui(Player *player, const Station *stations, size_t count);
+int run_tui(Player *player, const Station *stations, size_t count, bool show_visualizer);
 
 #endif

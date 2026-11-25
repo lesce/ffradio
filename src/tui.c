@@ -1,4 +1,5 @@
 #include "radio.h"
+#include "visualizer.h"
 
 #include <curses.h>
 #include <libavutil/time.h>
@@ -8,27 +9,24 @@
 #include <unistd.h>
 #include <wchar.h>
 
-enum { LOGO_HEIGHT = 7, LOGO_WIDTH = 28, WAVE_FRAMES = 8, WAVE_ROWS = 5 };
-
-static const char *const radio_logo[LOGO_HEIGHT] = {
-    "     _   _           _   _",
-    "    /   /             \\   \\",
-    "   (   (  (` (-o-) `)  )   )",
-    "    \\   \\_ `  -+-  ` _/   /",
-    "     \\_       -+-       _/",
-    "              -+-",
-    "            FFRADIO",
+enum {
+    LOGO_HEIGHT = 7, LOGO_WIDTH = 33, PIXEL_ROWS = (LOGO_HEIGHT - 1) * 2,
+    ANTENNA_WIDTH = 9, WAVE_FRAMES = 8, WAVE_CYCLE_US = 3000000
 };
 
-static const char *const waves[WAVE_FRAMES][WAVE_ROWS] = {
-    {"", "", "          (` (-o-) `)", "           `  -+-  `", "              -+-"},
-    {"", "          /         \\", "         (   (-o-)   )", "          \\   -+-   /", "              -+-"},
-    {"          _         _", "         /           \\", "        (    (-o-)    )", "         \\    -+-    /", "              -+-"},
-    {"         _           _", "        /             \\", "       (     (-o-)     )", "        \\_    -+-    _/", "              -+-"},
-    {"        _             _", "       /               \\", "      (      (-o-)      )", "       \\      -+-      /", "        _     -+-     _"},
-    {"       _               _", "      /                 \\", "     (       (-o-)       )", "      \\       -+-       /", "       \\_     -+-     _/"},
-    {"      _                 _", "     /                   \\", "    (        (-o-)        )", "     \\        -+-        /", "      \\_      -+-      _/"},
-    {"     _                   _", "    /                     \\", "   (         (-o-)         )", "    \\         -+-         /", "     \\_       -+-       _/"},
+static const char antenna[PIXEL_ROWS][ANTENNA_WIDTH + 1] = {
+    ".........",
+    ".........",
+    "...###...",
+    "..#####..",
+    "..#####..",
+    "...###...",
+    "...###...",
+    "..##.##..",
+    "..#####..",
+    ".##...##.",
+    ".#######.",
+    "#########",
 };
 
 static const char *const skull_head[] = {
@@ -92,6 +90,55 @@ static void line_at(int row, const char *text, int style)
     text_at(row, col, COLS - col, text, style);
 }
 
+static void draw_wave(bool pixels[PIXEL_ROWS][LOGO_WIDTH], int phase)
+{
+    const int center_x = LOGO_WIDTH / 2;
+    const int center_y = 4;
+    const int radius = 5 + phase;
+    const int height = 2 + phase / 3;
+    for (int dy = -height; dy <= height; dy++) {
+        int x = radius - (dy * dy + height) / (2 * height);
+        pixels[center_y + dy][center_x - x] = true;
+        pixels[center_y + dy][center_x + x] = true;
+    }
+}
+
+static void draw_antenna(bool playing, int style)
+{
+    bool pixels[PIXEL_ROWS][LOGO_WIDTH] = {{false}};
+    int antenna_x = (LOGO_WIDTH - ANTENNA_WIDTH) / 2;
+    for (int row = 0; row < PIXEL_ROWS; row++)
+        for (int col = 0; col < ANTENNA_WIDTH; col++)
+            pixels[row][antenna_x + col] = antenna[row][col] == '#';
+
+    if (playing) {
+        int phase = (int)(av_gettime_relative() / (WAVE_CYCLE_US / WAVE_FRAMES) % WAVE_FRAMES);
+        draw_wave(pixels, phase);
+        draw_wave(pixels, (phase + WAVE_FRAMES / 2) % WAVE_FRAMES);
+    }
+
+    // One terminal cell packs two pixel rows. Keep a fallback for the C locale.
+    const char *const blocks[] = {" ", "▀", "▄", "█"};
+    const char *const fallback[] = {" ", "^", "_", "#"};
+    const char *const *glyphs = wcwidth(L'▀') == 1 && wcwidth(L'▄') == 1 &&
+        wcwidth(L'█') == 1 ? blocks : fallback;
+    int x = (COLS - LOGO_WIDTH) / 2;
+    for (int row = 0; row < PIXEL_ROWS; row += 2) {
+        char line[LOGO_WIDTH * 3 + 1];
+        size_t offset = 0;
+        for (int col = 0; col < LOGO_WIDTH; col++) {
+            int index = pixels[row][col] + 2 * pixels[row + 1][col];
+            const char *glyph = glyphs[index];
+            size_t bytes = strlen(glyph);
+            memcpy(line + offset, glyph, bytes);
+            offset += bytes;
+        }
+        line[offset] = '\0';
+        text_at(row / 2, x, LOGO_WIDTH, line, style);
+    }
+    text_at(LOGO_HEIGHT - 1, (COLS - 7) / 2, 7, "FFRADIO", style);
+}
+
 static void draw_logo(bool skull, bool playing)
 {
     if (COLS < LOGO_WIDTH || LINES < LOGO_HEIGHT + 6)
@@ -108,23 +155,7 @@ static void draw_logo(bool skull, bool playing)
         return;
     }
 
-    int x = (COLS - LOGO_WIDTH) / 2;
-    size_t phase = (size_t)(av_gettime_relative() / (3000000 / WAVE_FRAMES)) % WAVE_FRAMES;
-    for (int row = 0; row < LOGO_HEIGHT; row++) {
-        if (!playing || row >= WAVE_ROWS) {
-            text_at(row, x, LOGO_WIDTH, radio_logo[row], style);
-            continue;
-        }
-
-        char line[LOGO_WIDTH + 1];
-        snprintf(line, sizeof(line), "%-*s", LOGO_WIDTH,
-                 waves[(phase + WAVE_FRAMES / 2) % WAVE_FRAMES][row]);
-        const char *wave = waves[phase][row];
-        for (size_t col = 0; wave[col]; col++)
-            if (wave[col] != ' ')
-                line[col] = wave[col];
-        text_at(row, x, LOGO_WIDTH, line, style);
-    }
+    draw_antenna(playing, style);
 }
 
 static void panel(int row, int col, int height, int width, const char *title)
@@ -149,12 +180,21 @@ static void label(int row, int col, int width, const char *name, const char *val
     text_at(row, col + label_width, width - label_width, value, style);
 }
 
-static bool show_logo(void)
+static bool show_logo(bool playing_view)
 {
-    return COLS >= LOGO_WIDTH && LINES >= LOGO_HEIGHT + 6;
+    return COLS >= LOGO_WIDTH && LINES >= (playing_view ? 21 : LOGO_HEIGHT + 6);
 }
 
-static void draw_player(const Station *station, const Status *status, bool skull)
+static void draw_header(bool skull, bool playing, bool inline_logo)
+{
+    if (inline_logo)
+        text_at(LOGO_HEIGHT - 1, (COLS - 7) / 2, 7, "FFRADIO", COLOR_PAIR(5) | A_BOLD);
+    else
+        draw_logo(skull, playing);
+}
+
+static void draw_player(const Station *station, const Status *status, bool skull,
+                        bool inline_logo)
 {
     int footer = LINES - 1;
     int width = least(COLS - 2, 64);
@@ -163,9 +203,9 @@ static void draw_player(const Station *station, const Status *status, bool skull
         return;
     }
     int x = (COLS - width) / 2;
-    int y = LINES >= 21 && show_logo() ? LOGO_HEIGHT + 1 : 0;
+    int y = show_logo(true) ? LOGO_HEIGHT + 1 : 0;
     if (y)
-        draw_logo(skull, status->state == PLAYING);
+        draw_header(skull, status->state == PLAYING, inline_logo);
 
     bool error = *status->error && LINES >= 7;
     int body_end = footer - error;
@@ -234,15 +274,15 @@ static void draw_player(const Station *station, const Status *status, bool skull
 }
 
 static void draw_menu(const Station *stations, size_t count, size_t index,
-                      const Status *status, bool skull)
+                      const Status *status, bool skull, bool inline_logo)
 {
     if (LINES < 5 || COLS < 16) {
         line_at(0, "Resize terminal or press q", A_BOLD);
         return;
     }
-    int y = show_logo() ? LOGO_HEIGHT + 1 : 0;
+    int y = show_logo(false) ? LOGO_HEIGHT + 1 : 0;
     if (y)
-        draw_logo(skull, false);
+        draw_header(skull, false, inline_logo);
     int width = least(64, COLS - 2);
     int x = (COLS - width) / 2;
     int footer = LINES - 1;
@@ -275,15 +315,18 @@ static void colors(void)
     init_pair(6, COLOR_WHITE, background);
 }
 
-int run_tui(Player *player, const Station *stations, size_t count)
+int run_tui(Player *player, const Station *stations, size_t count, bool show_visualizer)
 {
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         fputs("ffradio requires an interactive terminal\n", stderr);
         return 1;
     }
+    Visualizer *visualizer = show_visualizer ? visualizer_open() : NULL;
     WINDOW *screen = initscr();
-    if (!screen)
+    if (!screen) {
+        visualizer_close(visualizer);
         return 1;
+    }
     raw();
     noecho();
     keypad(screen, TRUE);
@@ -293,21 +336,35 @@ int run_tui(Player *player, const Station *stations, size_t count)
     size_t index = 0;
     bool playing_view = false;
     bool skull = false;
+    bool previous_inline_logo = false;
     for (;;) {
         Status status;
         player_status(player, &status);
         if (status.state == FAILED || status.state == STOPPED)
             playing_view = false;
 
+        bool inline_logo = visualizer && !skull && show_logo(playing_view);
+        if (inline_logo != previous_inline_logo)
+            clearok(screen, TRUE);
+        previous_inline_logo = inline_logo;
         erase();
         if (playing_view)
-            draw_player(&stations[index], &status, skull);
+            draw_player(&stations[index], &status, skull, inline_logo);
         else
-            draw_menu(stations, count, index, &status, skull);
+            draw_menu(stations, count, index, &status, skull, inline_logo);
         refresh();
-        timeout(playing_view ? 100 : 400);
+        int row, col;
+        getyx(screen, row, col);
+        visualizer_update(visualizer, status.state == PLAYING,
+                          inline_logo ? LOGO_HEIGHT - 1 : 0, COLS, row, col);
+        timeout(inline_logo && status.state == PLAYING ? 50 : playing_view ? 100 : 400);
 
         int key = getch();
+        if (key == KEY_RESIZE) {
+            visualizer_update(visualizer, false, 0, 0, 0, 0);
+            clearok(screen, TRUE);
+            continue;
+        }
         if (key == 'q' || key == 3 || (!playing_view && key == 27))
             break;
         if (key == 'l') {
@@ -338,6 +395,7 @@ int run_tui(Player *player, const Station *stations, size_t count)
             }
         }
     }
+    visualizer_close(visualizer);
     endwin();
     player_stop(player);
     return 0;
