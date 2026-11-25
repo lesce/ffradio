@@ -228,14 +228,14 @@ static void end_graphics(const Visualizer *visualizer)
         fputs("\033\\", stdout);
 }
 
-static void tmux_cursor(int row, int col, bool save)
+static void place_tmux_image(unsigned image, int row, int col, int width, int rows)
 {
-    fputs("\033Ptmux;\033\033", stdout);
-    if (save)
-        printf("7\033\033[%d;%dH", row + 1, col + 1);
-    else
-        fputs("8", stdout);
-    fputs("\033\\", stdout);
+    // tmux may reposition the cursor between passthrough sequences. Keep the
+    // move, placement and restore in one short sequence after uploading pixels.
+    printf("\033Ptmux;\033\0337\033\033[?25l\033\033[%d;%dH"
+           "\033\033_Ga=p,q=2,i=%u,p=1,c=%d,r=%d,C=1;\033\033\\"
+           "\033\0338\033\033[?25l\033\\",
+           row + 1, col + 1, image, width, rows);
 }
 
 static void hide_image(Visualizer *visualizer)
@@ -380,8 +380,6 @@ static bool send_image(Visualizer *visualizer, int rows, int cols, int width,
     bool placeholders = visualizer->tmux && !visualizer->tmux_direct;
     if (!visualizer->tmux)
         printf("\033[1;%dH", col + 1);
-    else if (visualizer->tmux_direct)
-        tmux_cursor(visualizer->pane_row, visualizer->pane_col + col, true);
     const char *data = visualizer->encoded;
     size_t length = strlen(data);
     const size_t chunk_size = 4096;
@@ -391,8 +389,8 @@ static bool send_image(Visualizer *visualizer, int rows, int cols, int width,
         begin_graphics(visualizer);
         if (offset == 0) {
             printf("a=%c,q=2,f=24,o=z,s=%d,v=%d,i=%u",
-                   placeholders ? 't' : 'T', WIDTH, HEIGHT, visualizer->image);
-            if (!placeholders)
+                   visualizer->tmux ? 't' : 'T', WIDTH, HEIGHT, visualizer->image);
+            if (!visualizer->tmux)
                 printf(",p=1,c=%d,r=%d,C=1", width, rows);
             printf(",m=%d;", more);
         } else {
@@ -410,7 +408,8 @@ static bool send_image(Visualizer *visualizer, int rows, int cols, int width,
             send_placeholders(visualizer->image, rows, col, width);
     }
     if (visualizer->tmux_direct)
-        tmux_cursor(0, 0, false);
+        place_tmux_image(visualizer->image, visualizer->pane_row,
+                         visualizer->pane_col + col, width, rows);
     else if (!visualizer->tmux || place)
         printf("\033[%d;%dH", cursor_row + 1, cursor_col + 1);
     fflush(stdout);
