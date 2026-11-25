@@ -315,13 +315,14 @@ static void colors(void)
     init_pair(6, COLOR_WHITE, background);
 }
 
-int run_tui(Player *player, const Station *stations, size_t count, bool show_visualizer)
+int run_tui(Player *player, const Station *stations, size_t count, VisualizerMode visualizer_mode)
 {
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         fputs("ffradio requires an interactive terminal\n", stderr);
         return 1;
     }
-    Visualizer *visualizer = show_visualizer ? visualizer_open() : NULL;
+    Visualizer *visualizer = visualizer_mode == VISUALIZER_OFF ?
+        NULL : visualizer_open(visualizer_mode == VISUALIZER_ITERM);
     WINDOW *screen = initscr();
     if (!screen) {
         visualizer_close(visualizer);

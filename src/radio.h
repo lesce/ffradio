@@ -46,6 +46,7 @@ void player_status(Player *player, Status *status);
 void player_adjust_volume(Player *player, int delta);
 void player_toggle_mute(Player *player);
 void player_toggle_record(Player *player);
-int run_tui(Player *player, const Station *stations, size_t count, bool show_visualizer);
+typedef enum { VISUALIZER_OFF, VISUALIZER_AUTO, VISUALIZER_ITERM } VisualizerMode;
+int run_tui(Player *player, const Station *stations, size_t count, VisualizerMode visualizer_mode);
 
 #endif

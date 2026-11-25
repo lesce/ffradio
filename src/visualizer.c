@@ -1,13 +1,16 @@
 #include "visualizer.h"
 
 #include <SDL.h>
+#include <errno.h>
 #include <libavutil/base64.h>
 #include <libavutil/random_seed.h>
 #include <libavutil/time.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <termios.h>
 #include <unistd.h>
 #include <wchar.h>
 #include <zlib.h>
@@ -146,6 +149,52 @@ static bool supports_graphics(void)
         (program && strcmp(program, "ghostty") == 0) || getenv("KITTY_WINDOW_ID");
 }
 
+static bool probe_graphics(void)
+{
+    struct termios saved;
+    if (tcgetattr(STDIN_FILENO, &saved) != 0)
+        return false;
+    struct termios input = saved;
+    input.c_lflag &= ~(ICANON | ECHO | ISIG);
+    input.c_cc[VMIN] = 0;
+    input.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &input) != 0)
+        return false;
+
+    // Query a one-pixel image without displaying it. DA marks the end of the
+    // response even on terminals that ignore the graphics query.
+    bool supported = false;
+    char reply[512] = {0};
+    size_t used = 0;
+    fputs("\033_Ga=q,i=31,t=d,f=24,s=1,v=1;AAAA\033\\\033[c", stdout);
+    fflush(stdout);
+    const int64_t deadline = av_gettime_relative() + 750000;
+    while (used < sizeof(reply) - 1) {
+        int64_t remaining = deadline - av_gettime_relative();
+        if (remaining <= 0)
+            break;
+        struct pollfd tty = {.fd = STDIN_FILENO, .events = POLLIN};
+        int ready = poll(&tty, 1, (int)((remaining + 999) / 1000));
+        if (ready < 0 && errno == EINTR)
+            continue;
+        if (ready <= 0 || !(tty.revents & POLLIN))
+            break;
+        ssize_t count = read(STDIN_FILENO, reply + used, sizeof(reply) - used - 1);
+        if (count <= 0)
+            break;
+        used += (size_t)count;
+        reply[used] = '\0';
+        supported = strstr(reply, "\033_Gi=31;OK\033\\") != NULL;
+        const char *attributes = strstr(reply, "\033[?");
+        if (attributes && strchr(attributes + 3, 'c'))
+            break;
+    }
+
+    while (tcsetattr(STDIN_FILENO, TCSANOW, &saved) != 0 && errno == EINTR)
+        ;
+    return supported;
+}
+
 static bool tmux_passthrough_enabled(void)
 {
     FILE *query = popen("tmux show-options -pAv -t \"$TMUX_PANE\" allow-passthrough 2>/dev/null",
@@ -185,7 +234,7 @@ static void hide_image(Visualizer *visualizer)
     }
 }
 
-Visualizer *visualizer_open(void)
+Visualizer *visualizer_open(bool force_iterm)
 {
     bool tmux = getenv("TMUX") && getenv("TMUX_PANE");
     if (tmux && (wcwidth(L'\U0010eeee') != 1 || !tmux_passthrough_enabled())) {
@@ -193,9 +242,9 @@ Visualizer *visualizer_open(void)
               "using the terminal logo\n", stderr);
         return NULL;
     }
-    if (!tmux && !supports_graphics()) {
-        fputs("visualizer: use Kitty, Ghostty, or iTerm2 3.6+ directly for inline graphics; "
-              "using the terminal logo\n", stderr);
+    if (!tmux && !force_iterm && !supports_graphics() &&
+        !(getenv("SSH_TTY") && probe_graphics())) {
+        fputs("visualizer: terminal graphics unavailable; using the terminal logo\n", stderr);
         return NULL;
     }
 

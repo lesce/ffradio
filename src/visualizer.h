@@ -5,7 +5,7 @@
 
 typedef struct Visualizer Visualizer;
 
-Visualizer *visualizer_open(void);
+Visualizer *visualizer_open(bool force_iterm);
 void visualizer_update(Visualizer *visualizer, bool playing, int rows, int cols,
                        int cursor_row, int cursor_col);
 void visualizer_close(Visualizer *visualizer);

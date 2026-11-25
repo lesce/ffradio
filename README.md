@@ -48,6 +48,14 @@ The optional visualizer draws the pixel-art scene inside the terminal using
 the Kitty graphics protocol. Run it directly in Kitty, Ghostty, or iTerm2 3.6+.
 Press `l` to switch between the antenna scene and the skull.
 
+### SSH
+
+In a regular iTerm2, Kitty or Ghostty session, connect with `ssh -t` and run
+`./ffradio --visualizer` on the remote host. Ffradio queries the local
+terminal when SSH exposes only a generic terminal type such as
+`xterm-256color`. If iTerm2 does not answer the query, run
+`./ffradio --visualizer=iterm2` to select inline graphics explicitly.
+
 ### SSH and tmux
 
 Use a current iTerm2, Kitty, or Ghostty as your local terminal, then connect
