@@ -334,9 +334,18 @@ int run_tui(Player *player, const Station *stations, size_t count, VisualizerMod
     curs_set(0);
     colors();
 
+    enum { FOCUS_IN = KEY_MAX + 1, FOCUS_OUT };
+    bool track_focus = visualizer && visualizer_mode == VISUALIZER_ITERM && getenv("TMUX") &&
+        define_key("\033[I", FOCUS_IN) == OK && define_key("\033[O", FOCUS_OUT) == OK;
+    if (track_focus) {
+        fputs("\033[?1004h", stdout);
+        fflush(stdout);
+    }
+
     size_t index = 0;
     bool playing_view = false;
     bool skull = false;
+    bool focused = true;
     bool previous_inline_logo = false;
     for (;;) {
         Status status;
@@ -344,7 +353,8 @@ int run_tui(Player *player, const Station *stations, size_t count, VisualizerMod
         if (status.state == FAILED || status.state == STOPPED)
             playing_view = false;
 
-        bool inline_logo = !skull && show_logo(playing_view) && visualizer_ready(visualizer);
+        bool inline_logo = !skull && show_logo(playing_view) &&
+            (focused ? visualizer_ready(visualizer) : previous_inline_logo);
         if (inline_logo != previous_inline_logo)
             clearok(screen, TRUE);
         previous_inline_logo = inline_logo;
@@ -353,14 +363,22 @@ int run_tui(Player *player, const Station *stations, size_t count, VisualizerMod
             draw_player(&stations[index], &status, skull, inline_logo);
         else
             draw_menu(stations, count, index, &status, skull, inline_logo);
+        if (track_focus)
+            move(0, 0);
         refresh();
         int row, col;
         getyx(screen, row, col);
-        visualizer_update(visualizer, status.state == PLAYING,
-                          inline_logo ? LOGO_HEIGHT - 1 : 0, COLS, row, col);
-        timeout(inline_logo && status.state == PLAYING ? 50 : playing_view ? 100 : 400);
+        if (focused || !inline_logo)
+            visualizer_update(visualizer, status.state == PLAYING,
+                              inline_logo ? LOGO_HEIGHT - 1 : 0, COLS, row, col);
+        timeout(!focused ? 400 : inline_logo && status.state == PLAYING ? 50 :
+                playing_view ? 100 : 400);
 
         int key = getch();
+        if (track_focus && (key == FOCUS_IN || key == FOCUS_OUT)) {
+            focused = key == FOCUS_IN;
+            continue;
+        }
         if (key == KEY_RESIZE) {
             visualizer_update(visualizer, false, 0, 0, 0, 0);
             clearok(screen, TRUE);
@@ -397,6 +415,10 @@ int run_tui(Player *player, const Station *stations, size_t count, VisualizerMod
         }
     }
     visualizer_close(visualizer);
+    if (track_focus) {
+        fputs("\033[?1004l", stdout);
+        fflush(stdout);
+    }
     endwin();
     player_stop(player);
     return 0;

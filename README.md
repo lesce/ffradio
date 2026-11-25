@@ -75,6 +75,10 @@ Use one attached tmux client and a normal attach session. If the client
 cannot show the image at the pane's coordinates, ffradio shows the
 terminal logo.
 
+To pause visualizer updates when switching away from the iTerm2 tab, enable
+tmux focus reporting with `tmux set-option -s focus-events on`, then detach
+and reattach. Audio keeps playing while the tab is in the background.
+
 The default tmux path uses Unicode placeholders and needs a UTF-8 locale
 and 256-color support. Both paths need passthrough, and support one tmux layer.
 

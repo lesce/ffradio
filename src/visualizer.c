@@ -17,7 +17,7 @@
 
 enum {
     WIDTH = 192, HEIGHT = 108, CENTER = WIDTH / 2, EMITTER_Y = 38,
-    CYCLE_US = 3000000, CYCLE_FRAMES = 38,
+    CYCLE_US = 3000000, CYCLE_FRAMES = 38, TMUX_DIRECT_FRAMES = 24,
     PALETTE_START = 16, PALETTE_SIZE = 256
 };
 
@@ -212,38 +212,41 @@ static bool tmux_passthrough_enabled(void)
     return pclose(query) == 0 && enabled;
 }
 
-static void begin_graphics(const Visualizer *visualizer)
+static void begin_graphics(bool escape, bool wrap)
 {
-    if (visualizer->tmux)
-        fputs("\033Ptmux;\033", stdout);
+    if (wrap)
+        fputs("\033Ptmux;", stdout);
+    if (escape)
+        fputs("\033", stdout);
     fputs("\033_G", stdout);
 }
 
-static void end_graphics(const Visualizer *visualizer)
+static void end_graphics(bool escape, bool wrap)
 {
-    if (visualizer->tmux)
+    if (escape)
         fputs("\033", stdout);
     fputs("\033\\", stdout);
-    if (visualizer->tmux)
+    if (wrap)
         fputs("\033\\", stdout);
 }
 
 static void place_tmux_image(unsigned image, int row, int col, int width, int rows)
 {
-    // tmux may reposition the cursor between passthrough sequences. Keep the
-    // move, placement and restore in one short sequence after uploading pixels.
-    printf("\033Ptmux;\033\0337\033\033[?25l\033\033[%d;%dH"
+    // This runs inside the same passthrough as the image upload.
+    printf("\033\0337\033\033[?25l\033\033[%d;%dH"
            "\033\033_Ga=p,q=2,i=%u,p=1,c=%d,r=%d,C=1;\033\033\\"
-           "\033\0338\033\033[?25l\033\\",
+           "\033\0338",
            row + 1, col + 1, image, width, rows);
 }
 
 static void hide_image(Visualizer *visualizer)
 {
     if (visualizer->visible) {
-        begin_graphics(visualizer);
+        begin_graphics(visualizer->tmux, visualizer->tmux);
         printf("a=d,d=I,i=%u,q=2;", visualizer->image);
-        end_graphics(visualizer);
+        end_graphics(visualizer->tmux, visualizer->tmux);
+        if (visualizer->tmux_direct)
+            fputs("\033[?25l", stdout);
         fflush(stdout);
         visualizer->visible = false;
     }
@@ -380,13 +383,15 @@ static bool send_image(Visualizer *visualizer, int rows, int cols, int width,
     bool placeholders = visualizer->tmux && !visualizer->tmux_direct;
     if (!visualizer->tmux)
         printf("\033[1;%dH", col + 1);
+    else if (visualizer->tmux_direct)
+        fputs("\033Ptmux;", stdout);
     const char *data = visualizer->encoded;
     size_t length = strlen(data);
     const size_t chunk_size = 4096;
     for (size_t offset = 0; offset < length; offset += chunk_size) {
         size_t remaining = length - offset;
         int more = remaining > chunk_size;
-        begin_graphics(visualizer);
+        begin_graphics(visualizer->tmux, placeholders);
         if (offset == 0) {
             printf("a=%c,q=2,f=24,o=z,s=%d,v=%d,i=%u",
                    visualizer->tmux ? 't' : 'T', WIDTH, HEIGHT, visualizer->image);
@@ -397,20 +402,23 @@ static bool send_image(Visualizer *visualizer, int rows, int cols, int width,
             printf("m=%d;", more);
         }
         fwrite(data + offset, 1, more ? chunk_size : remaining, stdout);
-        end_graphics(visualizer);
+        end_graphics(visualizer->tmux, placeholders);
     }
     // Let tmux position the image cells so split panes can move or be clipped.
     if (placeholders) {
-        begin_graphics(visualizer);
+        begin_graphics(true, true);
         printf("a=p,q=2,i=%u,p=1,U=1,c=%d,r=%d;", visualizer->image, width, rows);
-        end_graphics(visualizer);
+        end_graphics(true, true);
         if (place)
             send_placeholders(visualizer->image, rows, col, width);
     }
-    if (visualizer->tmux_direct)
+    if (visualizer->tmux_direct) {
         place_tmux_image(visualizer->image, visualizer->pane_row,
                          visualizer->pane_col + col, width, rows);
-    else if (!visualizer->tmux || place)
+        // tmux resets the real terminal after passthrough. Set cursor
+        // visibility on the pane itself after ending the passthrough.
+        fputs("\033\\\033[?25l", stdout);
+    } else if (!visualizer->tmux || place)
         printf("\033[%d;%dH", cursor_row + 1, cursor_col + 1);
     fflush(stdout);
     return true;
@@ -431,8 +439,9 @@ void visualizer_update(Visualizer *visualizer, bool playing, int rows, int cols,
     if (playing && !visualizer->playing)
         visualizer->playing_since = now;
     visualizer->playing = playing;
+    int frame_count = visualizer->tmux_direct ? TMUX_DIRECT_FRAMES : CYCLE_FRAMES;
     int frame = playing ?
-        (int)(((now - visualizer->playing_since) % CYCLE_US) * CYCLE_FRAMES / CYCLE_US) : -1;
+        (int)(((now - visualizer->playing_since) % CYCLE_US) * frame_count / CYCLE_US) : -1;
     bool place = !visualizer->visible || rows != visualizer->rows || cols != visualizer->cols;
     // An idle pane may have been redrawn by a newly attached terminal.
     bool refresh_idle = visualizer->tmux && !playing && now - visualizer->last_sent >= 1000000;
@@ -457,7 +466,7 @@ void visualizer_update(Visualizer *visualizer, bool playing, int rows, int cols,
 
     draw_landscape(visualizer->renderer);
     if (playing) {
-        unsigned phase = (unsigned)frame * 3000 / CYCLE_FRAMES;
+        unsigned phase = (unsigned)frame * 3000 / frame_count;
         draw_wave(visualizer->renderer, (phase + 1500) % 3000);
         draw_wave(visualizer->renderer, phase);
     }
