@@ -1,0 +1,344 @@
+#include "radio.h"
+
+#include <curses.h>
+#include <libavutil/time.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <wchar.h>
+
+enum { LOGO_HEIGHT = 7, LOGO_WIDTH = 28, WAVE_FRAMES = 8, WAVE_ROWS = 5 };
+
+static const char *const radio_logo[LOGO_HEIGHT] = {
+    "     _   _           _   _",
+    "    /   /             \\   \\",
+    "   (   (  (` (-o-) `)  )   )",
+    "    \\   \\_ `  -+-  ` _/   /",
+    "     \\_       -+-       _/",
+    "              -+-",
+    "            FFRADIO",
+};
+
+static const char *const waves[WAVE_FRAMES][WAVE_ROWS] = {
+    {"", "", "          (` (-o-) `)", "           `  -+-  `", "              -+-"},
+    {"", "          /         \\", "         (   (-o-)   )", "          \\   -+-   /", "              -+-"},
+    {"          _         _", "         /           \\", "        (    (-o-)    )", "         \\    -+-    /", "              -+-"},
+    {"         _           _", "        /             \\", "       (     (-o-)     )", "        \\_    -+-    _/", "              -+-"},
+    {"        _             _", "       /               \\", "      (      (-o-)      )", "       \\      -+-      /", "        _     -+-     _"},
+    {"       _               _", "      /                 \\", "     (       (-o-)       )", "      \\       -+-       /", "       \\_     -+-     _/"},
+    {"      _                 _", "     /                   \\", "    (        (-o-)        )", "     \\        -+-        /", "      \\_      -+-      _/"},
+    {"     _                   _", "    /                     \\", "   (         (-o-)         )", "    \\         -+-         /", "     \\_       -+-       _/"},
+};
+
+static const char *const skull_head[] = {
+    "    .-\"\"\"\"-.",
+    "   /        \\",
+    "  |  ()  ()  |",
+    "  |     ^    |",
+};
+
+static const char *const skull_jaws[][2] = {
+    {"   \\_ |||| _/", "     '----'"},
+    {"   \\_ vvvv _/", "     |____|"},
+    {"   \\_ vvvv _/", "    \\_    _/"},
+    {"   \\_ vvvv _/", "     |____|"},
+};
+
+static int least(int a, int b)
+{
+    return a < b ? a : b;
+}
+
+static void text_at(int row, int col, int width, const char *text, int style)
+{
+    if (row < 0 || row >= LINES || col < 0 || col >= COLS)
+        return;
+    width = least(width, COLS - col - (row == LINES - 1));
+    if (width <= 0)
+        return;
+
+    attrset(style);
+    move(row, col);
+    mbstate_t state = {0};
+    while (*text) {
+        wchar_t character;
+        size_t length = mbrtowc(&character, text, MB_CUR_MAX, &state);
+        int cells = 1;
+        if (length == (size_t)-1 || length == (size_t)-2) {
+            memset(&state, 0, sizeof(state));
+            length = 1;
+            addch('?');
+        } else if ((cells = wcwidth(character)) < 0) {
+            cells = 1;
+            addch(' ');
+        } else {
+            if (cells > width)
+                break;
+            addnstr(text, (int)length);
+        }
+        width -= cells;
+        text += length;
+        if (width == 0)
+            break;
+    }
+    attrset(A_NORMAL);
+}
+
+static void line_at(int row, const char *text, int style)
+{
+    int bytes = (int)strlen(text);
+    int col = bytes < COLS ? (COLS - bytes) / 2 : 0;
+    text_at(row, col, COLS - col, text, style);
+}
+
+static void draw_logo(bool skull, bool playing)
+{
+    if (COLS < LOGO_WIDTH || LINES < LOGO_HEIGHT + 6)
+        return;
+    int style = COLOR_PAIR(5) | A_BOLD;
+    if (skull) {
+        int x = (COLS - 14) / 2;
+        for (size_t row = 0; row < sizeof(skull_head) / sizeof(skull_head[0]); row++)
+            text_at((int)row, x, 14, skull_head[row], style);
+        size_t jaw = playing ? (size_t)(av_gettime_relative() / 200000) % 4 : 0;
+        text_at(4, x, 14, skull_jaws[jaw][0], style);
+        text_at(5, x, 14, skull_jaws[jaw][1], style);
+        text_at(6, x + 4, 10, "FFRADIO", style);
+        return;
+    }
+
+    int x = (COLS - LOGO_WIDTH) / 2;
+    size_t phase = (size_t)(av_gettime_relative() / (3000000 / WAVE_FRAMES)) % WAVE_FRAMES;
+    for (int row = 0; row < LOGO_HEIGHT; row++) {
+        if (!playing || row >= WAVE_ROWS) {
+            text_at(row, x, LOGO_WIDTH, radio_logo[row], style);
+            continue;
+        }
+
+        char line[LOGO_WIDTH + 1];
+        snprintf(line, sizeof(line), "%-*s", LOGO_WIDTH,
+                 waves[(phase + WAVE_FRAMES / 2) % WAVE_FRAMES][row]);
+        const char *wave = waves[phase][row];
+        for (size_t col = 0; wave[col]; col++)
+            if (wave[col] != ' ')
+                line[col] = wave[col];
+        text_at(row, x, LOGO_WIDTH, line, style);
+    }
+}
+
+static void panel(int row, int col, int height, int width, const char *title)
+{
+    if (height < 2 || width < 4 || row + height > LINES)
+        return;
+    mvhline(row, col + 1, ACS_HLINE, width - 2);
+    mvhline(row + height - 1, col + 1, ACS_HLINE, width - 2);
+    mvvline(row + 1, col, ACS_VLINE, height - 2);
+    mvvline(row + 1, col + width - 1, ACS_VLINE, height - 2);
+    mvaddch(row, col, ACS_ULCORNER);
+    mvaddch(row, col + width - 1, ACS_URCORNER);
+    mvaddch(row + height - 1, col, ACS_LLCORNER);
+    mvaddch(row + height - 1, col + width - 1, ACS_LRCORNER);
+    text_at(row, col + 2, width - 4, title, A_BOLD);
+}
+
+static void label(int row, int col, int width, const char *name, const char *value, int style)
+{
+    int label_width = width >= 30 ? 11 : 8;
+    text_at(row, col, label_width - 1, name, COLOR_PAIR(3));
+    text_at(row, col + label_width, width - label_width, value, style);
+}
+
+static bool show_logo(void)
+{
+    return COLS >= LOGO_WIDTH && LINES >= LOGO_HEIGHT + 6;
+}
+
+static void draw_player(const Station *station, const Status *status, bool skull)
+{
+    int footer = LINES - 1;
+    int width = least(COLS - 2, 64);
+    if (width < 16 || LINES < 5) {
+        line_at(0, "Resize terminal or press q", A_BOLD);
+        return;
+    }
+    int x = (COLS - width) / 2;
+    int y = LINES >= 21 && show_logo() ? LOGO_HEIGHT + 1 : 0;
+    if (y)
+        draw_logo(skull, status->state == PLAYING);
+
+    bool error = *status->error && LINES >= 7;
+    int body_end = footer - error;
+    int height = least(12, body_end - y);
+    panel(y, x, height, width, " now playing ");
+
+    char description[600];
+    int row = y + 1;
+    int bottom = y + height - 1;
+    if (row < bottom)
+        label(row++, x + 2, width - 4, "station", station->name, A_NORMAL);
+    if (row < bottom)
+        label(row++, x + 2, width - 4, "title", *status->title ?
+              status->title : "(radio silence so far…)", A_BOLD);
+    if (row < bottom)
+        label(row++, x + 2, width - 4, "state", *status->message ?
+              status->message : "playing", COLOR_PAIR(status->state == PLAYING ? 4 : 2));
+    if (row < bottom) {
+        snprintf(description, sizeof(description), "%d%%%s", status->volume,
+                 status->muted ? "  MUTE" : "");
+        label(row++, x + 2, width - 4, "volume", description, A_NORMAL);
+    }
+    if (row < bottom) {
+        snprintf(description, sizeof(description), "%s%s%s", status->icy_name,
+                 *status->icy_name && *status->icy_genre ? " · " : "", status->icy_genre);
+        label(row++, x + 2, width - 4, "who", description, A_NORMAL);
+    }
+    if (row < bottom) {
+        description[0] = '\0';
+        if (*status->codec)
+            snprintf(description, sizeof(description), "%s · %g kHz · %d kbps (%s)",
+                     status->codec, status->sample_rate / 1000.0,
+                     status->bitrate, status->backend);
+        label(row++, x + 2, width - 4, "format", description, A_NORMAL);
+    }
+    if (row < bottom) {
+        long seconds = (long)status->elapsed;
+        snprintf(description, sizeof(description), "%02ld:%02ld  (buffer %.1f s)",
+                 seconds / 60, seconds % 60, status->buffered);
+        label(row++, x + 2, width - 4, "elapsed", description, A_NORMAL);
+    }
+    if (row < bottom) {
+        const char *name = strrchr(status->recording, '/');
+        if (*status->recording)
+            snprintf(description, sizeof(description), "● %.580s",
+                     name ? name + 1 : status->recording);
+        label(row++, x + 2, width - 4, "record", *status->recording ?
+              description : "—", *status->recording ? COLOR_PAIR(2) | A_BOLD : A_NORMAL);
+    }
+    if (row < bottom && status->underruns) {
+        snprintf(description, sizeof(description), "(%u audio underruns)", status->underruns);
+        text_at(row, x + 2, width - 4, description, COLOR_PAIR(3));
+    }
+
+    int history = y + height;
+    if (history + 1 < body_end) {
+        text_at(history++, x + 2, width - 4, "Track history", COLOR_PAIR(3) | A_BOLD);
+        if (!status->history_count)
+            text_at(history, x + 2, width - 4, "No previous tracks yet", A_NORMAL);
+        for (size_t i = 0; i < status->history_count && history < body_end; i++)
+            text_at(history++, x + 2, width - 4, status->history[i], A_NORMAL);
+    }
+    if (error)
+        text_at(footer - 1, 1, COLS - 2, status->error, COLOR_PAIR(2));
+    line_at(footer, "s stop · r rec · m mute · +/- vol · n/p station · l logo · q quit", COLOR_PAIR(6));
+}
+
+static void draw_menu(const Station *stations, size_t count, size_t index,
+                      const Status *status, bool skull)
+{
+    if (LINES < 5 || COLS < 16) {
+        line_at(0, "Resize terminal or press q", A_BOLD);
+        return;
+    }
+    int y = show_logo() ? LOGO_HEIGHT + 1 : 0;
+    if (y)
+        draw_logo(skull, false);
+    int width = least(64, COLS - 2);
+    int x = (COLS - width) / 2;
+    int footer = LINES - 1;
+    bool error = status->state == FAILED && *status->error;
+    int rows = footer - error - y - 2;
+    size_t visible = (size_t)rows < count ? (size_t)rows : count;
+    size_t first = index < visible ? 0 : index - visible + 1;
+    panel(y, x, (int)visible + 2, width, " stations ");
+    for (size_t i = 0; i < visible; i++) {
+        size_t station = first + i;
+        text_at(y + 1 + (int)i, x + 2, width - 4, stations[station].name,
+                station == index ? COLOR_PAIR(1) | A_REVERSE | A_BOLD : A_NORMAL);
+    }
+    if (error)
+        text_at(footer - 1, 1, COLS - 2, status->error, COLOR_PAIR(2));
+    line_at(footer, "Up/Down or j/k select · Enter play · l logo · q quit", COLOR_PAIR(6));
+}
+
+static void colors(void)
+{
+    if (!has_colors())
+        return;
+    start_color();
+    int background = use_default_colors() == OK ? -1 : COLOR_BLACK;
+    init_pair(1, COLOR_YELLOW, background);
+    init_pair(2, COLOR_RED, background);
+    init_pair(3, COLOR_CYAN, background);
+    init_pair(4, COLOR_GREEN, background);
+    init_pair(5, COLOR_YELLOW, background);
+    init_pair(6, COLOR_WHITE, background);
+}
+
+int run_tui(Player *player, const Station *stations, size_t count)
+{
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+        fputs("ffradio requires an interactive terminal\n", stderr);
+        return 1;
+    }
+    WINDOW *screen = initscr();
+    if (!screen)
+        return 1;
+    raw();
+    noecho();
+    keypad(screen, TRUE);
+    curs_set(0);
+    colors();
+
+    size_t index = 0;
+    bool playing_view = false;
+    bool skull = false;
+    for (;;) {
+        Status status;
+        player_status(player, &status);
+        if (status.state == FAILED || status.state == STOPPED)
+            playing_view = false;
+
+        erase();
+        if (playing_view)
+            draw_player(&stations[index], &status, skull);
+        else
+            draw_menu(stations, count, index, &status, skull);
+        refresh();
+        timeout(playing_view ? 100 : 400);
+
+        int key = getch();
+        if (key == 'q' || key == 3 || (!playing_view && key == 27))
+            break;
+        if (key == 'l') {
+            skull = !skull;
+        } else if (playing_view) {
+            switch (key) {
+            case 's': case 27:
+                player_stop(player);
+                playing_view = false;
+                break;
+            case 'r': player_toggle_record(player); break;
+            case 'm': player_toggle_mute(player); break;
+            case '+': case '=': case KEY_UP: player_adjust_volume(player, 5); break;
+            case '-': case '_': case KEY_DOWN: player_adjust_volume(player, -5); break;
+            case 'n': case 'p':
+                index = key == 'n' ? (index + 1) % count : (index + count - 1) % count;
+                player_play(player, &stations[index]);
+                break;
+            }
+        } else {
+            switch (key) {
+            case 'k': case KEY_UP: index = (index + count - 1) % count; break;
+            case 'j': case KEY_DOWN: index = (index + 1) % count; break;
+            case '\n': case '\r': case KEY_ENTER:
+                player_play(player, &stations[index]);
+                playing_view = true;
+                break;
+            }
+        }
+    }
+    endwin();
+    player_stop(player);
+    return 0;
+}

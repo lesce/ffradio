@@ -1,5 +1,0 @@
-av>=19.0
-numpy>=2.0
-sounddevice>=0.5; platform_system != "OpenBSD"   # portaudio can't reach sndio
-PySDL2>=0.9.14                                   # SDL2 sink — uses sndio on OpenBSD
-pysdl2-dll>=2.30; sys_platform in "darwin,win32"  # bundled SDL2 for convenience

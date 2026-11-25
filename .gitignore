@@ -4,3 +4,8 @@ __pycache__/
 recordings/
 *.mka
 .DS_Store
+
+/ffradio
+/player-smoke
+/ffradio.dSYM/
+/player-smoke.dSYM/
