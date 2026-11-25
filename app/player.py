@@ -48,6 +48,7 @@ _MAX_RETRIES = 6
 _FALLBACK_RATE = 48000  # used if the audio device rejects the stream rate
 
 _TITLE_POLL_S = 0.5
+_TRACK_HISTORY_LIMIT = 20
 _STREAM_TITLE_LINE = re.compile(r"^ {4}StreamTitle[ \t]*:([^\r\n]*)", re.I | re.M)
 _FORMAT_LOG_LOCK = threading.Lock()
 
@@ -91,6 +92,7 @@ class Status:
     icy_genre: str = ""
     icy_description: str = ""
     stream_title: str = ""
+    track_history: tuple[str, ...] = ()  # completed tracks, newest first
 
     # session
     elapsed_s: float = 0.0
@@ -208,6 +210,7 @@ class Player:
         self._lock = threading.Lock()
         self._fields = asdict(Status())
         self._state = self._fields.pop("state")
+        self._completed_tracks: deque[str] = deque(maxlen=_TRACK_HISTORY_LIMIT)
 
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
@@ -242,7 +245,7 @@ class Player:
             self._want_record = False
             self._recorder = None
             self._set_state(station=station, state=PlayState.CONNECTING,
-                            message="connecting…")
+                            message="connecting…", stream_title="")
         self._buf.clear()
         self._buf.closed = False
         self._thread = threading.Thread(target=self._worker, daemon=True,
@@ -297,6 +300,7 @@ class Player:
                         rec_path=rec_path if rec_on else "",
                         elapsed_s=self._played_frames / max(self._rate, 1),
                         buffered_s=self._buf.frames() / max(self._rate, 1),
+                        track_history=tuple(self._completed_tracks),
                         station=self._station)
             return Status(**base)
 
@@ -392,6 +396,7 @@ class Player:
                     format="flt", layout="stereo", rate=rate)
             prefill_target = int(_PREFILL_S * rate)
             output_started = False
+            playing_title = ""
 
             for pkt in container.demux(stream):
                 if stop.is_set():
@@ -402,7 +407,15 @@ class Player:
                     if title is not None and title != stream_title:
                         stream_title = title
                         with self._lock:
+                            if stop.is_set():
+                                return True
                             self._fields["stream_title"] = stream_title
+                            # A different non-empty title marks a track change
+                            # within this connection. Blanks may be temporary.
+                            if output_started and title and title != playing_title:
+                                if playing_title:
+                                    self._completed_tracks.appendleft(playing_title)
+                                playing_title = title
 
                 self._recorder_tick(pkt, stream)
 
@@ -418,6 +431,9 @@ class Player:
                 if not output_started and self._buf.frames() >= prefill_target:
                     sink.start()
                     with self._lock:
+                        if stop.is_set():
+                            return True
+                        playing_title = stream_title
                         self._set_state(state=PlayState.PLAYING, message="")
                     output_started = True
 

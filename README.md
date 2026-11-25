@@ -88,6 +88,9 @@ Only what comes from the stream and is actionable:
 - **elapsed + buffer** — listen time and network buffer depth
 - **state** — connecting / buffering / playing / reconnecting, with errors
 - **record** — live `●` indicator with the file being written
+- **track history** — up to 20 completed tracks across stations, newest first,
+  kept until the app exits. A new ICY title on the same stream marks the end
+  of the previous track.
 
 ## Design
 

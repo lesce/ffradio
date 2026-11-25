@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import curses
 import time
+import unicodedata
 from itertools import zip_longest
 
 from .player import PlayState, Player
@@ -94,12 +95,19 @@ PLAYER_KEYS = "s stop · r record · m mute · +/− volume · ↑/↓ volume ·
 
 
 def _clip(text: str, width: int) -> str:
-    text = text or ""
     if width <= 1:
         return ""
-    if len(text) <= width:
-        return text
-    return text[: width - 1] + "…"
+    text = text or ""
+    cells = 0
+    clip_at = 0
+    for index, char in enumerate(text):
+        if unicodedata.category(char) not in ("Mn", "Me", "Cf"):
+            cells += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if cells < width:
+            clip_at = index + 1
+        elif cells > width:
+            return text[:clip_at] + "…"
+    return text
 
 
 def _mmss(seconds: float) -> str:
@@ -115,7 +123,7 @@ def _init_colors() -> None:
         bg = -1
     except curses.error:
         bg = curses.COLOR_BLACK
-    curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_YELLOW)  # selection
+    curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_MAGENTA) # selection
     curses.init_pair(2, curses.COLOR_RED, bg)                     # REC/errors
     curses.init_pair(3, curses.COLOR_CYAN, bg)                    # labels
     curses.init_pair(4, curses.COLOR_GREEN, bg)                   # healthy state
@@ -151,10 +159,10 @@ def draw_logo(scr, width: int, *, playing: bool = False) -> None:
         lines = (*waves, *LOGO[len(first_wave):])
 
     x = (width - LOGO_WIDTH) // 2
-    style = curses.color_pair(5) | curses.A_BOLD
+    #style = curses.color_pair(3) | curses.A_BOLD
     for row, line in enumerate(lines):
         if line:
-            scr.addstr(row, x, line, style)
+            scr.addstr(row, x, line)
 
 
 def _fmt_elapsed(status) -> str:
@@ -213,8 +221,17 @@ def draw_player(scr, status) -> None:
                    _clip(f"({status.underruns} network hiccups this session)", inner_w),
                    curses.color_pair(3))
 
+    history_y = y + box_h
+    footer_y = h - 1
+    history_rows = footer_y - history_y - 1 - bool(status.error)
+    if history_rows > 0:
+        scr.addstr(history_y, x + 2, "Track history", curses.color_pair(3) | curses.A_BOLD)
+        titles = status.track_history or ("No previous tracks yet",)
+        for row, title in enumerate(titles[:history_rows], history_y + 1):
+            scr.addstr(row, x + 2, _clip(title, inner_w))
+
     footer = PLAYER_KEYS
-    scr.addstr(h - 1, max(0, (w - len(footer)) // 2), footer, curses.color_pair(6))
+    scr.addstr(footer_y, max(0, (w - len(footer)) // 2), footer, curses.color_pair(6))
     if status.error:
         scr.addstr(h - 2, 3, _clip(f"last error: {status.error}", w - 6),
                    curses.color_pair(2))
