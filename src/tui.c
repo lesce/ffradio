@@ -344,7 +344,7 @@ int run_tui(Player *player, const Station *stations, size_t count, VisualizerMod
         if (status.state == FAILED || status.state == STOPPED)
             playing_view = false;
 
-        bool inline_logo = visualizer && !skull && show_logo(playing_view);
+        bool inline_logo = !skull && show_logo(playing_view) && visualizer_ready(visualizer);
         if (inline_logo != previous_inline_logo)
             clearok(screen, TRUE);
         previous_inline_logo = inline_logo;

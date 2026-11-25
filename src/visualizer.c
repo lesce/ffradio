@@ -32,7 +32,12 @@ struct Visualizer {
     int frame;
     int64_t playing_since;
     int64_t last_sent;
+    int64_t geometry_checked;
+    int pane_row;
+    int pane_col;
+    bool pane_visible;
     bool tmux;
+    bool tmux_direct;
     bool playing;
     bool visible;
 };
@@ -223,6 +228,16 @@ static void end_graphics(const Visualizer *visualizer)
         fputs("\033\\", stdout);
 }
 
+static void tmux_cursor(int row, int col, bool save)
+{
+    fputs("\033Ptmux;\033\033", stdout);
+    if (save)
+        printf("7\033\033[%d;%dH", row + 1, col + 1);
+    else
+        fputs("8", stdout);
+    fputs("\033\\", stdout);
+}
+
 static void hide_image(Visualizer *visualizer)
 {
     if (visualizer->visible) {
@@ -237,7 +252,8 @@ static void hide_image(Visualizer *visualizer)
 Visualizer *visualizer_open(bool force_iterm)
 {
     bool tmux = getenv("TMUX") && getenv("TMUX_PANE");
-    if (tmux && (wcwidth(L'\U0010eeee') != 1 || !tmux_passthrough_enabled())) {
+    if (tmux && ((!force_iterm && wcwidth(L'\U0010eeee') != 1) ||
+                 !tmux_passthrough_enabled())) {
         fputs("visualizer: tmux needs a UTF-8 locale and allow-passthrough on; "
               "using the terminal logo\n", stderr);
         return NULL;
@@ -252,11 +268,12 @@ Visualizer *visualizer_open(bool force_iterm)
     if (!visualizer)
         return NULL;
     visualizer->tmux = tmux;
+    visualizer->tmux_direct = tmux && force_iterm;
     // Use an indexed foreground and a third placeholder mark through tmux.
     // iTerm2 often advertises xterm-256color over SSH, even with RGB support.
     unsigned seed = av_get_random_seed();
     unsigned palette_colors = PALETTE_SIZE - PALETTE_START;
-    visualizer->image = tmux ?
+    visualizer->image = tmux && !force_iterm ?
         ((seed / palette_colors % 32) << 24) | (PALETTE_START + seed % palette_colors) :
         0x010000U | (seed & 0xfeffffU);
     visualizer->surface = SDL_CreateRGBSurfaceWithFormat(0, WIDTH, HEIGHT, 24,
@@ -278,6 +295,49 @@ Visualizer *visualizer_open(bool force_iterm)
         return NULL;
     }
     return visualizer;
+}
+
+bool visualizer_ready(Visualizer *visualizer)
+{
+    if (!visualizer || !visualizer->tmux_direct)
+        return visualizer != NULL;
+
+    int64_t now = av_gettime_relative();
+    if (visualizer->geometry_checked && now - visualizer->geometry_checked < 250000)
+        return visualizer->pane_visible;
+    visualizer->geometry_checked = now;
+    FILE *query = popen(
+        "tmux display-message -p -t \"$TMUX_PANE\" "
+        "'#{pane_left} #{pane_top} #{window_width} #{window_height} "
+        "#{client_width} #{client_height} #{status-position} "
+        "#{pane_active} #{window_active} #{window_active_clients} "
+        "#{pane_in_mode} #{client_control_mode}' 2>/dev/null", "r");
+    if (!query) {
+        visualizer->pane_visible = false;
+        return false;
+    }
+    int col, row, window_width, window_height, client_width, client_height;
+    int pane_active, window_active, viewers, pane_in_mode, control_mode;
+    char status_position[8];
+    char reply[128];
+    int fields = fgets(reply, sizeof(reply), query) ?
+        sscanf(reply, "%d %d %d %d %d %d %7s %d %d %d %d %d",
+               &col, &row, &window_width, &window_height, &client_width, &client_height,
+               status_position, &pane_active, &window_active, &viewers, &pane_in_mode,
+               &control_mode) : 0;
+    visualizer->pane_visible = pclose(query) == 0 && fields == 12 && pane_active &&
+        window_active && viewers == 1 && !pane_in_mode && !control_mode &&
+        window_width == client_width && client_height >= window_height &&
+        client_height - window_height <= 5;
+    if (visualizer->pane_visible) {
+        if (strcmp(status_position, "top") == 0)
+            row += client_height - window_height;
+        if (row != visualizer->pane_row || col != visualizer->pane_col)
+            hide_image(visualizer);
+        visualizer->pane_row = row;
+        visualizer->pane_col = col;
+    }
+    return visualizer->pane_visible;
 }
 
 // The Kitty protocol maps these combining marks to row and column indices.
@@ -317,8 +377,11 @@ static bool send_image(Visualizer *visualizer, int rows, int cols, int width,
         return false;
 
     int col = (cols - width) / 2;
+    bool placeholders = visualizer->tmux && !visualizer->tmux_direct;
     if (!visualizer->tmux)
         printf("\033[1;%dH", col + 1);
+    else if (visualizer->tmux_direct)
+        tmux_cursor(visualizer->pane_row, visualizer->pane_col + col, true);
     const char *data = visualizer->encoded;
     size_t length = strlen(data);
     const size_t chunk_size = 4096;
@@ -328,8 +391,8 @@ static bool send_image(Visualizer *visualizer, int rows, int cols, int width,
         begin_graphics(visualizer);
         if (offset == 0) {
             printf("a=%c,q=2,f=24,o=z,s=%d,v=%d,i=%u",
-                   visualizer->tmux ? 't' : 'T', WIDTH, HEIGHT, visualizer->image);
-            if (!visualizer->tmux)
+                   placeholders ? 't' : 'T', WIDTH, HEIGHT, visualizer->image);
+            if (!placeholders)
                 printf(",p=1,c=%d,r=%d,C=1", width, rows);
             printf(",m=%d;", more);
         } else {
@@ -339,14 +402,16 @@ static bool send_image(Visualizer *visualizer, int rows, int cols, int width,
         end_graphics(visualizer);
     }
     // Let tmux position the image cells so split panes can move or be clipped.
-    if (visualizer->tmux) {
+    if (placeholders) {
         begin_graphics(visualizer);
         printf("a=p,q=2,i=%u,p=1,U=1,c=%d,r=%d;", visualizer->image, width, rows);
         end_graphics(visualizer);
         if (place)
             send_placeholders(visualizer->image, rows, col, width);
     }
-    if (!visualizer->tmux || place)
+    if (visualizer->tmux_direct)
+        tmux_cursor(0, 0, false);
+    else if (!visualizer->tmux || place)
         printf("\033[%d;%dH", cursor_row + 1, cursor_col + 1);
     fflush(stdout);
     return true;

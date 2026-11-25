@@ -69,10 +69,14 @@ tmux set-option -p allow-passthrough on
 LC_CTYPE=en_US.UTF-8 ./ffradio --visualizer
 ```
 
-The remote host needs a UTF-8 locale and tmux needs 256-color support.
-The visualizer uses the Kitty protocol's Unicode placeholders to keep the
-image within the pane. Ffradio falls back to its terminal logo when passthrough
-is disabled. One tmux layer is supported.
+In iTerm2 use `./ffradio --visualizer=iterm2` inside tmux. This places the
+image directly over the active pane and avoids visible placeholder marks.
+Use one attached tmux client and a normal attach session. If the client
+cannot show the image at the pane's coordinates, ffradio shows the
+terminal logo.
+
+The default tmux path uses Unicode placeholders and needs a UTF-8 locale
+and 256-color support. Both paths need passthrough, and support one tmux layer.
 
 The station file is a JSON object mapping station names to stream URLs.
 By default, the player looks for `radios.json` next to the executable.
