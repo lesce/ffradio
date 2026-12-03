@@ -40,6 +40,8 @@ mkdir -p ~/bin
 printf '#!/bin/sh\nexec /usr/bin/pkg-config "$@" | sed -E "s/-Wl,-rpath-link,[^ ]*//g"\n' \
     > ~/bin/pkg-config
 chmod +x ~/bin/pkg-config
+pkg_add py3-numpy
+python3 -m venv --system-site-packages .venv
 
 PATH="$HOME/bin:$PATH" .venv/bin/pip install -r requirements.txt
 ```
