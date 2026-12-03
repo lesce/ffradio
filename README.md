@@ -1,5 +1,5 @@
 # ffradio
-
+![screenshot](image.png)
 A terminal icecast/radio player built **directly on the FFmpeg libraries**
 (`libavformat` / `libavcodec` / `libswresample` via [PyAV](https://github.com/pyav-org/pyav)),
 with output straight to CoreAudio (`sounddevice`) — no `ffplay` subprocess.
