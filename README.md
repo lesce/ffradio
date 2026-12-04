@@ -107,13 +107,16 @@ Only what comes from the stream and is actionable:
                                                 recording taps │ packets (codec copy)
                                                                ▼
                               AudioSink (portaudio | SDL2) ◄─ buffer
-                              callback pulls samples          → .mka remux
+                              outputs PCM samples             → .mka remux
 ```
 
 - **Stop and station switching** cancel the current session without waiting
   for the stream to respond. The UI stays responsive while the worker cleans up.
 - **Buffering** starts playback with 2 seconds of audio and can hold 4 seconds.
   After an underrun, playback waits for 150 ms of audio before resuming.
+- **SDL2 output** keeps up to 200 ms of audio in SDL's native queue so short
+  delays in Python do not interrupt delivery to the audio device. Volume and
+  mute changes apply as the queue refills.
 - **Recording** remuxes the original compressed packets into Matroska without
   re-encoding.
 - **Reconnect** with exponential backoff on any transport failure; if

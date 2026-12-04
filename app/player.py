@@ -1,7 +1,7 @@
 """Decode radio streams and remux compressed packets for recording.
 
 The playback worker demuxes and decodes audio into a bounded buffer.
-The output callback pulls stereo float32 samples from that buffer, while
+The audio sink pulls stereo float32 samples from that buffer, while
 the TUI reads immutable status snapshots and issues playback controls.
 """
 
@@ -402,6 +402,12 @@ class Player:
                 return np.zeros((frames, 2), dtype=np.float32)
             return self._fill(session, buffer, frames)
 
+        def output_failed(exc: SinkError) -> None:
+            if buffer is not None:
+                buffer.close()
+            self._publish(session, state=PlayState.RECONNECTING,
+                          error=str(exc), message="audio device failed")
+
         try:
             if not self._publish(session, state=PlayState.CONNECTING, message="connecting…"):
                 return True
@@ -437,7 +443,7 @@ class Player:
             ):
                 return True
 
-            sink, rate = self._open_output(session, source_rate, fill)
+            sink, rate = self._open_output(session, source_rate, fill, output_failed)
             if sink is None:
                 return True
             buffer = _AudioBuffer(rate)
@@ -484,19 +490,24 @@ class Player:
                             # Start after prefill even if one frame is larger than the ring.
                             prefill = prefill_target - buffer.frames()
                             if not buffer.put(pcm[:prefill]) or not self._start_output(session, sink):
-                                return True
+                                return session.stopped.is_set()
                             pcm = pcm[prefill:]
                             output_started = True
                             playing_title = stream_title
                         if not buffer.put(pcm):
-                            return True
+                            return session.stopped.is_set()
 
             # Finite sources can end before prefill. Drain whatever was decoded.
             buffer.finish()
-            if buffer.frames():
-                if not output_started and not self._start_output(session, sink):
+            if buffer.frames() and not output_started:
+                if not self._start_output(session, sink):
                     return True
+                output_started = True
+            if output_started:
                 buffer.wait_drained()
+                drain = getattr(sink, "drain", None)
+                if drain is not None:
+                    drain(session.stopped)
             return session.stopped.is_set()
         except SinkError as exc:
             self._publish(session, error=str(exc), message="audio device failed")
@@ -517,7 +528,7 @@ class Player:
                 except av.FFmpegError as exc:
                     self._publish(session, error=str(exc))
 
-    def _open_output(self, session: _Playback, source_rate: int, fill):
+    def _open_output(self, session: _Playback, source_rate: int, fill, on_error):
         from .audio import SinkError, create_sink
 
         with self._sink_lock:
@@ -526,7 +537,7 @@ class Player:
             self._close_output_locked()
             for rate in dict.fromkeys((source_rate, _FALLBACK_RATE)):
                 try:
-                    sink = create_sink(rate, 2, fill, prefer=self._sink_pref)
+                    sink = create_sink(rate, 2, fill, prefer=self._sink_pref, on_error=on_error)
                     try:
                         prepare = getattr(sink, "prepare", None)
                         if prepare is not None:
