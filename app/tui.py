@@ -217,8 +217,9 @@ def draw_player(scr, status) -> None:
     rec_text = f"● {status.rec_path}" if status.recording else "—"
     label(ty + 7, "record", rec_text, rec_color)
     if status.underruns:
+        underruns = f"Underruns {status.underruns} · {status.missed_frames} missing frames"
         scr.addstr(ty + 8, x + 2,
-                   _clip(f"({status.underruns} network hiccups this session)", inner_w),
+                   _clip(underruns, inner_w),
                    curses.color_pair(3))
 
     history_y = y + box_h
@@ -269,7 +270,10 @@ def draw_menu(scr, names: list[str], index: int, status=None) -> None:
 def run(radios: dict[str, str], record_dir: str, sink: str | None = None) -> None:
     player = Player(record_dir=record_dir, sink=sink)
     names = list(radios.keys())
-    curses.wrapper(_event_loop, player, names, radios)
+    try:
+        curses.wrapper(_event_loop, player, names, radios)
+    finally:
+        player.shutdown()
 
 
 def _event_loop(scr, player: Player, names: list[str], radios: dict[str, str]) -> None:

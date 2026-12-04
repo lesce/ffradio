@@ -110,10 +110,12 @@ Only what comes from the stream and is actionable:
                               callback pulls samples          → .mka remux
 ```
 
-- **Stop is a flag flip + join.** No subprocess exists to kill, so Ctrl+C has
-  nothing it can take down by accident.
-- **Recording** happens before decode: compressed packets are remuxed with
-  libavformat into Matroska — exact quality, any codec, tiny overhead.
+- **Stop and station switching** cancel the current session without waiting
+  for the stream to respond. The UI stays responsive while the worker cleans up.
+- **Buffering** starts playback with 2 seconds of audio and can hold 4 seconds.
+  After an underrun, playback waits for 150 ms of audio before resuming.
+- **Recording** remuxes the original compressed packets into Matroska without
+  re-encoding.
 - **Reconnect** with exponential backoff on any transport failure; if
   recording was active it continues into a new file segment.
 - Tuning knobs live at the top of [`app/player.py`](app/player.py)

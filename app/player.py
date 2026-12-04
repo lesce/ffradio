@@ -13,8 +13,10 @@ import re
 import threading
 import time
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from enum import Enum, auto
+from itertools import count
+from typing import Callable
 
 import av
 import numpy as np
@@ -42,8 +44,10 @@ _HTTP_OPTIONS = {
     "reconnect_delay_max": "4",
 }
 
-_PREFILL_S = 0.35  # wait for this much audio before opening the output device
-_BUFFER_S = 1.5  # ring buffer capacity (backpressure on the network read)
+_PREFILL_S = 2.0
+_BUFFER_S = 4.0
+_REBUFFER_S = 0.15
+_IO_TIMEOUT_S = 8.0
 _MAX_RETRIES = 6
 _FALLBACK_RATE = 48000  # used if the audio device rejects the stream rate
 
@@ -98,6 +102,7 @@ class Status:
     elapsed_s: float = 0.0
     buffered_s: float = 0.0
     underruns: int = 0
+    missed_frames: int = 0
     sink_backend: str = ""
 
     # controls state
@@ -110,30 +115,42 @@ class Status:
 
 
 class _AudioBuffer:
-    """Producer/consumer ring of small float32 ``(n, 2)`` blocks."""
+    """Bounded queue of interleaved stereo float32 samples."""
 
-    def __init__(self, capacity_frames: int):
+    def __init__(self, rate: int):
         self._cond = threading.Condition()
         self._chunks: deque[np.ndarray] = deque()
         self._frames = 0
-        self._capacity = capacity_frames
-        self.closed = False
+        self.rate = rate
+        self._capacity = int(_BUFFER_S * rate)
+        self._recovery_frames = int(_REBUFFER_S * rate)
+        self._rebuffering = False
+        self._finished = False
+        self._closed = False
 
-    def put(self, block: np.ndarray, timeout: float = 0.1) -> bool:
-        """Append a block, blocking while full (backpressure). False if closed."""
+    def put(self, block: np.ndarray) -> bool:
+        """Append PCM, waiting for space or a stop request."""
         with self._cond:
-            while self._frames >= self._capacity and not self.closed:
-                self._cond.wait(timeout)
-            if self.closed:
-                return False
-            self._chunks.append(block)
-            self._frames += block.shape[0]
-            self._cond.notify_all()
-            return True
+            while len(block):
+                self._cond.wait_for(lambda: self._closed or self._frames < self._capacity)
+                if self._closed:
+                    return False
+                size = min(len(block), self._capacity - self._frames)
+                self._chunks.append(block[:size])
+                self._frames += size
+                block = block[size:]
+            return not self._closed
 
-    def get(self, max_frames: int) -> np.ndarray:
-        """Drain up to ``max_frames`` frames, zero-padded when short."""
+    def get(self, max_frames: int) -> tuple[np.ndarray, int, int, bool]:
+        """Return PCM, consumed frames, missing frames, and rebuffering state."""
         with self._cond:
+            if self._closed:
+                return np.zeros((max_frames, 2), dtype=np.float32), 0, 0, False
+            if self._rebuffering and not self._finished:
+                target = min(self._capacity, max(self._recovery_frames, max_frames))
+                if self._frames < target:
+                    return np.zeros((max_frames, 2), dtype=np.float32), 0, max_frames, True
+
             out: list[np.ndarray] = []
             need = max_frames
             while need > 0 and self._chunks:
@@ -148,18 +165,26 @@ class _AudioBuffer:
                     self._chunks[0] = chunk[need:]
                     self._frames -= need
                     need = 0
-            self._cond.notify_all()
-        if out:
+            consumed = max_frames - need
+            missing = 0 if self._finished else need
+            self._rebuffering = bool(missing)
+            if consumed:
+                self._cond.notify_all()
+        if need:
+            data = np.zeros((max_frames, 2), dtype=np.float32)
+            offset = 0
+            for chunk in out:
+                data[offset:offset + len(chunk)] = chunk
+                offset += len(chunk)
+        elif out:
             data = np.concatenate(out) if len(out) > 1 else out[0]
         else:
             data = np.empty((0, 2), dtype=np.float32)
-        if data.shape[0] < max_frames:
-            pad = np.zeros((max_frames - data.shape[0], 2), dtype=np.float32)
-            data = np.concatenate((data, pad))
-        return data
+        return data, consumed, missing, bool(missing)
 
-    def clear(self) -> None:
+    def close(self) -> None:
         with self._cond:
+            self._closed = True
             self._chunks.clear()
             self._frames = 0
             self._cond.notify_all()
@@ -167,6 +192,15 @@ class _AudioBuffer:
     def frames(self) -> int:
         with self._cond:
             return self._frames
+
+    def finish(self) -> None:
+        with self._cond:
+            self._finished = True
+
+    def wait_drained(self) -> None:
+        with self._cond:
+            self._cond.wait_for(lambda: self._frames == 0,
+                                timeout=self._frames / self.rate + 1)
 
 
 def _sanitize(name: str) -> str:
@@ -178,27 +212,42 @@ class _Recorder:
 
     def __init__(self, base_dir: str, station: str, template: av.AudioStream):
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        self.part = 1
         os.makedirs(base_dir, exist_ok=True)
-        self._pattern = os.path.join(
-            base_dir, f"{_sanitize(station)}-{stamp}-part{{n}}.mka"
-        )
-        self._container = av.open(self._pattern.format(n=1), "w")
-        self._out_stream = self._container.add_stream_from_template(template=template)
+        for part in count(1):
+            self.path = os.path.join(base_dir, f"{_sanitize(station)}-{stamp}-part{part}.mka")
+            try:
+                with open(self.path, "xb"):
+                    pass
+            except FileExistsError:
+                continue
+            break
+
+        try:
+            self._container = av.open(self.path, "w")
+            try:
+                self._out_stream = self._container.add_stream_from_template(template=template)
+            except Exception:
+                self._container.close()
+                raise
+        except Exception:
+            os.unlink(self.path)
+            raise
 
     def write(self, pkt: av.Packet) -> None:
         pkt.stream = self._out_stream
         self._container.mux(pkt)
 
     def close(self) -> None:
-        try:
-            self._container.close()
-        finally:
-            self.part += 1
+        self._container.close()
 
-    @property
-    def path(self) -> str:
-        return self._pattern.format(n=self.part)
+
+@dataclass(eq=False)
+class _Playback:
+    station: str
+    url: str
+    stopped: threading.Event = field(default_factory=threading.Event)
+    buffer: _AudioBuffer | None = None
+    want_record: bool = False
 
 
 class Player:
@@ -209,72 +258,44 @@ class Player:
         self._sink_pref = sink
         self._lock = threading.Lock()
         self._fields = asdict(Status())
-        self._state = self._fields.pop("state")
+        self._active: _Playback | None = None
+        self._threads: set[threading.Thread] = set()
         self._completed_tracks: deque[str] = deque(maxlen=_TRACK_HISTORY_LIMIT)
-
-        self._thread: threading.Thread | None = None
-        self._stop_event = threading.Event()
-        self._station = ""
-
-        self._buf = _AudioBuffer(int(_BUFFER_S * 48000))
-        self._sink = None
-        self._sink_lock = threading.Lock()
-
-        # playback controls
         self._volume = 80
         self._muted = False
 
-        # per-session
-        self._url = ""
-        self._played_frames = 0
-        self._rate = 44100
-
-        # recorder (owned by the worker thread)
-        self._want_record = False
-        self._recorder: _Recorder | None = None
-
-    # ------------------------------------------------------------------ API
+        # Native device calls can wait for an audio callback, which takes _lock.
+        # Only worker threads take _sink_lock.
+        self._sink_lock = threading.Lock()
+        self._sink = None
 
     def play(self, station: str, url: str) -> None:
-        self.stop()
+        session = _Playback(station, url)
         with self._lock:
-            self._stop_event = threading.Event()
-            self._station = station
-            self._url = url
-            self._played_frames = 0
-            self._want_record = False
-            self._recorder = None
-            self._set_state(station=station, state=PlayState.CONNECTING,
-                            message="connecting…", stream_title="")
-        self._buf.clear()
-        self._buf.closed = False
-        self._thread = threading.Thread(target=self._worker, daemon=True,
-                                        name=f"ffradio-{station}")
-        self._thread.start()
+            self._cancel_locked()
+            self._active = session
+            self._fields = asdict(Status(station=station, state=PlayState.CONNECTING,
+                                        message="connecting…"))
+            self._start_thread_locked(self._worker, session)
 
     def stop(self) -> None:
-        self._stop_event.set()
-        self._buf.closed = True
         with self._lock:
-            if self._state not in (PlayState.IDLE, PlayState.STOPPED):
-                self._set_state(state=PlayState.STOPPING)
-        thread, self._thread = self._thread, None
-        if thread and thread.is_alive():
-            thread.join(timeout=3.0)
+            if self._cancel_locked():
+                self._fields.update(state=PlayState.STOPPED, message="", rec_path="")
 
     def shutdown(self) -> None:
         self.stop()
-        with self._sink_lock:
-            sink, self._sink = self._sink, None
-        if sink is not None:
-            try:
-                sink.close()
-            except Exception:
-                pass
+        with self._lock:
+            threads = tuple(self._threads)
+        deadline = time.monotonic() + 3.0
+        for thread in threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
     def toggle_record(self) -> None:
         """Request recording on/off; applied by the worker on the next packet."""
-        self._want_record = not self._want_record
+        with self._lock:
+            if self._active is not None and not self._active.stopped.is_set():
+                self._active.want_record = not self._active.want_record
 
     def set_volume(self, volume: int) -> None:
         volume = max(0, min(100, int(volume)))
@@ -291,115 +312,148 @@ class Player:
 
     def status(self) -> Status:
         with self._lock:
-            vol, muted = self._volume, self._muted
-            rec_on = self._want_record
-            rec_path = self._recorder.path if self._recorder else ""
+            session = self._active
+            buffer = session.buffer if session else None
             base = dict(self._fields)
-            base.update(state=self._state, volume=vol, muted=muted,
-                        recording=rec_on and self._state is PlayState.PLAYING,
-                        rec_path=rec_path if rec_on else "",
-                        elapsed_s=self._played_frames / max(self._rate, 1),
-                        buffered_s=self._buf.frames() / max(self._rate, 1),
-                        track_history=tuple(self._completed_tracks),
-                        station=self._station)
+            recording = bool(base["rec_path"] and session and session.want_record)
+            base.update(volume=self._volume, muted=self._muted,
+                        recording=recording, rec_path=base["rec_path"] if recording else "",
+                        buffered_s=buffer.frames() / buffer.rate if buffer else 0.0,
+                        track_history=tuple(self._completed_tracks))
             return Status(**base)
 
-    # -------------------------------------------------------------- worker
-
-    def _set_state(self, **kw) -> None:
-        self._state = kw.pop("state", self._state)
-        self._fields.update(kw)
-
-    def _fill(self, frames: int) -> np.ndarray:
-        """The one audio producer shared by every sink backend."""
-        with self._lock:
-            empty = self._buf.frames() == 0
-            gain = 0.0 if self._muted else self._volume / 100.0
-        if frames and empty:
-            with self._lock:
-                self._fields["underruns"] = self._fields.get("underruns", 0) + 1
-        data = self._buf.get(frames)
-        if gain != 1.0:
-            data = data * gain
-        self._played_frames += frames
-        return data
-
-    def _worker(self) -> None:
-        stop = self._stop_event
-        retry = 0
-        try:
-            while not stop.is_set():
-                ok = self._session(stop)
-                if ok or stop.is_set() or retry >= _MAX_RETRIES:
-                    break
-                retry += 1
-                wait = min(2 ** retry, 10)
+    def _start_thread_locked(self, target: Callable[[_Playback], None], session: _Playback) -> None:
+        def run() -> None:
+            try:
+                target(session)
+            finally:
                 with self._lock:
-                    self._set_state(state=PlayState.RECONNECTING,
-                                    message=f"reconnecting (attempt {retry}/{_MAX_RETRIES}) in {wait}s…")
-                if stop.wait(wait):
+                    self._threads.discard(threading.current_thread())
+
+        thread = threading.Thread(target=run, daemon=True, name=f"ffradio-{session.station}")
+        self._threads.add(thread)
+        try:
+            thread.start()
+        except RuntimeError:
+            self._threads.discard(thread)
+            raise
+
+    def _cancel_locked(self) -> bool:
+        session = self._active
+        if session is None or session.stopped.is_set():
+            return False
+        session.stopped.set()
+        if session.buffer is not None:
+            session.buffer.close()
+            self._start_thread_locked(self._release_output, session)
+        return True
+
+    def _publish(self, session: _Playback, **fields) -> bool:
+        with self._lock:
+            if self._active is not session or session.stopped.is_set():
+                return False
+            self._fields.update(fields)
+            return True
+
+    def _fill(self, session: _Playback, buffer: _AudioBuffer, frames: int) -> np.ndarray:
+        data, played, missing, rebuffering = buffer.get(frames)
+        with self._lock:
+            if self._active is not session or session.stopped.is_set() or session.buffer is not buffer:
+                return np.zeros((frames, 2), dtype=np.float32)
+            self._fields["missed_frames"] += missing
+            if rebuffering:
+                if self._fields["state"] is not PlayState.BUFFERING:
+                    self._fields["underruns"] += 1
+                    self._fields.update(state=PlayState.BUFFERING, message="rebuffering…")
+            elif self._fields["state"] is PlayState.BUFFERING:
+                self._fields.update(state=PlayState.PLAYING, message="")
+            self._fields["elapsed_s"] += played / buffer.rate
+            gain = 0.0 if self._muted else self._volume / 100.0
+        return data if gain == 1.0 else data * gain
+
+    def _worker(self, session: _Playback) -> None:
+        try:
+            for retry in range(_MAX_RETRIES + 1):
+                if session.stopped.is_set() or self._play_connection(session):
+                    break
+                if retry == _MAX_RETRIES:
+                    break
+                wait = min(2 ** (retry + 1), 10)
+                self._publish(
+                    session, state=PlayState.RECONNECTING,
+                    message=f"reconnecting (attempt {retry + 1}/{_MAX_RETRIES}) in {wait}s…",
+                )
+                if session.stopped.wait(wait):
                     break
         finally:
-            if self._stop_event is stop:
-                # superseded sessions leave their state alone
-                self._recorder_close()
-                self._buf.clear()
-                self._buf.closed = True
-                with self._lock:
-                    self._set_state(state=PlayState.STOPPED if stop.is_set()
-                                    else PlayState.FAILED)
+            self._publish(session, state=PlayState.FAILED)
 
-    def _session(self, stop: threading.Event) -> bool:
-        """One connection lifetime. Returns True when ended by user stop."""
+    def _play_connection(self, session: _Playback) -> bool:
+        """One connection lifetime. Return True when cancelled."""
         from .audio import SinkError
-        container: av.container.InputContainer | None = None
-        sink = None
-        try:
-            with self._lock:
-                self._set_state(state=PlayState.CONNECTING, message="connecting…")
-            url = self._url
-            container = av.open(url, options=_HTTP_OPTIONS)
-            streams = [s for s in container.streams if isinstance(s, av.AudioStream)]
-            if not streams:
-                raise av.FFmpegError("no audio stream in source")
-            stream = streams[0]
-            cc = stream.codec_context
-            rate = int(cc.sample_rate or 44100)
-            self._rate = rate
-            resampler = av.AudioResampler(format="flt", layout="stereo", rate=rate)
 
-            md = dict(container.metadata)
-            stream_title = md.get("StreamTitle", "")
+        container = None
+        sink = None
+        buffer: _AudioBuffer | None = None
+        recorder = None
+
+        def fill(frames: int) -> np.ndarray:
+            if buffer is None:
+                return np.zeros((frames, 2), dtype=np.float32)
+            return self._fill(session, buffer, frames)
+
+        try:
+            if not self._publish(session, state=PlayState.CONNECTING, message="connecting…"):
+                return True
+            url = session.url
+            container = av.open(url, options=_HTTP_OPTIONS, timeout=(_IO_TIMEOUT_S, _IO_TIMEOUT_S))
+            if session.stopped.is_set():
+                return True
+            stream = next(iter(container.streams.audio), None)
+            if stream is None:
+                self._publish(session, error="no audio stream in source")
+                return False
+
+            cc = stream.codec_context
+            source_rate = int(cc.sample_rate or 44100)
+            metadata = container.metadata
+            stream_title = metadata.get("StreamTitle", "")
             poll_title = url.lower().startswith(("http://", "https://"))
             next_title_poll = time.monotonic()
-            bitrate = cc.bit_rate or int(md.get("Icy-Br") or md.get("bitrate") or 0)
-            with self._lock:
-                self._set_state(
-                    codec=(cc.name or "?").upper(),
-                    sample_rate=rate,
-                    channels=2,  # we always render stereo
-                    bitrate_kbps=bitrate // 1000,
-                    icy_name=md.get("Icy-Name", ""),
-                    icy_genre=md.get("Icy-Genre", ""),
-                    icy_description=md.get("Icy-Description", ""),
-                    stream_title=stream_title,
-                    message="buffering…",
-                )
+            try:
+                icy_bitrate = int(metadata.get("Icy-Br", "0")) * 1000
+                bitrate = cc.bit_rate or icy_bitrate or int(metadata.get("bitrate", "0"))
+            except ValueError:
+                bitrate = cc.bit_rate or 0
+            if not self._publish(
+                session,
+                state=PlayState.BUFFERING, message="buffering…",
+                codec=(cc.name or "?").upper(), sample_rate=source_rate,
+                channels=2, bitrate_kbps=bitrate // 1000,
+                icy_name=metadata.get("Icy-Name", ""),
+                icy_genre=metadata.get("Icy-Genre", ""),
+                icy_description=metadata.get("Icy-Description", ""),
+                stream_title=stream_title,
+            ):
+                return True
 
-            # Fill the buffer before the output callback starts consuming it.
-            self._buf.clear()
-            sink = self._open_output()
-            if self._rate != rate:
-                # the sink device asked for a different rate than the stream
-                rate = self._rate
-                resampler = av.AudioResampler(
-                    format="flt", layout="stereo", rate=rate)
+            sink, rate = self._open_output(session, source_rate, fill)
+            if sink is None:
+                return True
+            buffer = _AudioBuffer(rate)
+            with self._lock:
+                if session.stopped.is_set():
+                    return True
+                session.buffer = buffer
+                self._fields["sink_backend"] = sink.name
+
+            resampler = av.AudioResampler(format="flt", layout="stereo", rate=rate)
             prefill_target = int(_PREFILL_S * rate)
             output_started = False
             playing_title = ""
 
             for pkt in container.demux(stream):
-                if stop.is_set():
+                if session.stopped.is_set():
                     return True
                 if poll_title and (now := time.monotonic()) >= next_title_poll:
                     next_title_poll = now + _TITLE_POLL_S
@@ -407,123 +461,141 @@ class Player:
                     if title is not None and title != stream_title:
                         stream_title = title
                         with self._lock:
-                            if stop.is_set():
+                            if session.stopped.is_set():
                                 return True
                             self._fields["stream_title"] = stream_title
-                            # A different non-empty title marks a track change
-                            # within this connection. Blanks may be temporary.
+                            # A new non-empty title marks the end of the prior track.
                             if output_started and title and title != playing_title:
                                 if playing_title:
                                     self._completed_tracks.appendleft(playing_title)
                                 playing_title = title
 
-                self._recorder_tick(pkt, stream)
-
                 try:
                     decoded = stream.decode(pkt)
                 except av.FFmpegError:
-                    continue  # first packets of a join are often truncated
-                for frame in decoded:
-                    for rf in resampler.resample(frame):
-                        pcm = rf.to_ndarray().reshape(-1, 2).astype(np.float32)
-                        if pcm.shape[0] and not self._buf.put(pcm):
-                            return True  # buffer closed => stopping
-                if not output_started and self._buf.frames() >= prefill_target:
-                    sink.start()
-                    with self._lock:
-                        if stop.is_set():
-                            return True
-                        playing_title = stream_title
-                        self._set_state(state=PlayState.PLAYING, message="")
-                    output_started = True
+                    decoded = []  # first packets of a join can be truncated
+                if pkt.size:
+                    recorder = self._record_packet(session, recorder, pkt, stream)
 
-            # container ended gracefully (server closed): treat as drop
-            return False
+                for frame in decoded:
+                    for resampled in resampler.resample(frame):
+                        pcm = resampled.to_ndarray().reshape(-1, 2)
+                        if not output_started and buffer.frames() + len(pcm) >= prefill_target:
+                            # Start after prefill even if one frame is larger than the ring.
+                            prefill = prefill_target - buffer.frames()
+                            if not buffer.put(pcm[:prefill]) or not self._start_output(session, sink):
+                                return True
+                            pcm = pcm[prefill:]
+                            output_started = True
+                            playing_title = stream_title
+                        if not buffer.put(pcm):
+                            return True
+
+            # Finite sources can end before prefill. Drain whatever was decoded.
+            buffer.finish()
+            if buffer.frames():
+                if not output_started and not self._start_output(session, sink):
+                    return True
+                buffer.wait_drained()
+            return session.stopped.is_set()
         except SinkError as exc:
-            if not stop.is_set():
-                with self._lock:
-                    self._set_state(error=str(exc), message="audio device failed")
+            self._publish(session, error=str(exc), message="audio device failed")
             return False
         except av.FFmpegError as exc:
-            if not stop.is_set():
-                with self._lock:
-                    self._set_state(error=str(exc), message="connection lost")
+            self._publish(session, error=str(exc), message="connection lost")
             return False
         finally:
+            if buffer is not None:
+                buffer.close()
             if sink is not None:
-                try:
-                    sink.stop()
-                    sink.close()
-                except Exception:
-                    pass
+                self._release_output(session)
+            if recorder is not None:
+                self._close_recording(session, recorder)
             if container is not None:
                 try:
                     container.close()
-                except Exception:
-                    pass
+                except av.FFmpegError as exc:
+                    self._publish(session, error=str(exc))
 
-    def _open_output(self):
+    def _open_output(self, session: _Playback, source_rate: int, fill):
         from .audio import SinkError, create_sink
-        try:
-            sink = create_sink(self._rate, 2, self._fill, prefer=self._sink_pref)
-            # SDL: open the shared device (paused) NOW, so its final rate is
-            # known before the resampler is built. PortAudio has no prepare().
-            prep = getattr(sink, "prepare", None)
-            if prep is not None:
-                prep()
-            pr = getattr(sink, "pcm_rate", None)
-            if pr and pr != self._rate:
-                # device runs at a different rate than the stream; adopt it
-                self._rate = pr
-        except SinkError:
-            if self._rate != _FALLBACK_RATE:
-                # device refuses the stream's native rate; resample instead
-                self._rate = _FALLBACK_RATE
-                sink = create_sink(self._rate, 2, self._fill, prefer=self._sink_pref)
-                prep = getattr(sink, "prepare", None)
-                if prep is not None:
-                    prep()
-                pr = getattr(sink, "pcm_rate", None)
-                if pr and pr != self._rate:
-                    self._rate = pr
-            else:
-                raise
+
         with self._sink_lock:
-            old, self._sink = self._sink, sink
-        if old is not None:
-            try:
-                old.close()
-            except Exception:
-                pass
-        with self._lock:
-            self._fields["sink_backend"] = sink.name if hasattr(sink, "name") else "?"
-        return sink
+            if session.stopped.is_set():
+                return None, source_rate
+            self._close_output_locked()
+            for rate in dict.fromkeys((source_rate, _FALLBACK_RATE)):
+                try:
+                    sink = create_sink(rate, 2, fill, prefer=self._sink_pref)
+                    try:
+                        prepare = getattr(sink, "prepare", None)
+                        if prepare is not None:
+                            prepare()
+                    except Exception:
+                        sink.close()
+                        raise
+                except SinkError:
+                    if rate == _FALLBACK_RATE:
+                        raise
+                    continue
+                if session.stopped.is_set():
+                    sink.close()
+                    return None, source_rate
+                self._sink = (session, sink)
+                return sink, getattr(sink, "pcm_rate", rate)
 
-    # ------------------------------------------------------------ recording
+    def _start_output(self, session: _Playback, sink) -> bool:
+        from .audio import SinkError
 
-    def _recorder_tick(self, pkt: av.Packet, stream: av.AudioStream) -> None:
-        want = self._want_record
-        if want and self._recorder is None:
+        with self._sink_lock:
+            if not self._publish(session, state=PlayState.PLAYING, message=""):
+                return False
             try:
-                self._recorder = _Recorder(self._record_dir, self._station, stream)
+                sink.start()
             except Exception as exc:
-                self._want_record = False
-                with self._lock:
-                    self._fields["message"] = f"record failed: {exc}"
-                return
-        elif not want and self._recorder is not None:
-            self._recorder_close()
-            return
-        if self._recorder is not None:
-            try:
-                self._recorder.write(pkt)
-            except Exception:
-                self._recorder_close()
+                raise SinkError(str(exc)) from exc
+            return True
 
-    def _recorder_close(self) -> None:
-        if self._recorder is not None:
+    def _release_output(self, session: _Playback) -> None:
+        with self._sink_lock:
+            if self._sink is not None and self._sink[0] is session:
+                self._close_output_locked()
+
+    def _close_output_locked(self) -> None:
+        if self._sink is not None:
+            _, sink = self._sink
+            self._sink = None
             try:
-                self._recorder.close()
+                sink.close()
             except Exception:
                 pass
-            self._recorder = None
+
+    def _record_packet(self, session: _Playback, recorder: _Recorder | None,
+                       pkt: av.Packet, stream: av.AudioStream) -> _Recorder | None:
+        with self._lock:
+            want_record = session.want_record and not session.stopped.is_set()
+        if not want_record:
+            if recorder is not None:
+                self._close_recording(session, recorder)
+            return None
+        try:
+            if recorder is None:
+                recorder = _Recorder(self._record_dir, session.station, stream)
+                self._publish(session, rec_path=recorder.path)
+            recorder.write(pkt)
+            return recorder
+        except Exception as exc:
+            if recorder is not None:
+                self._close_recording(session, recorder)
+            with self._lock:
+                session.want_record = False
+            self._publish(session, error=f"record failed: {exc}")
+            return None
+
+    def _close_recording(self, session: _Playback, recorder: _Recorder) -> None:
+        try:
+            recorder.close()
+        except Exception as exc:
+            self._publish(session, error=f"record close failed: {exc}")
+        finally:
+            self._publish(session, rec_path="")
