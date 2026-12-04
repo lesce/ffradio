@@ -15,11 +15,14 @@ import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from enum import Enum, auto
+from functools import partial
 from itertools import count
 from typing import Callable
 
 import av
 import numpy as np
+
+from .trace import Emit, PlaybackTrace, ms, timed, trace_packets
 
 
 class PlayState(Enum):
@@ -248,12 +251,14 @@ class _Playback:
     stopped: threading.Event = field(default_factory=threading.Event)
     buffer: _AudioBuffer | None = None
     want_record: bool = False
+    trace_id: int = 0
 
 
 class Player:
     """One shared player; the UI drives it with play()/stop() and keys."""
 
-    def __init__(self, record_dir: str = "recordings", sink: str | None = None):
+    def __init__(self, record_dir: str = "recordings", sink: str | None = None,
+                 trace: PlaybackTrace | None = None):
         self._record_dir = record_dir
         self._sink_pref = sink
         self._lock = threading.Lock()
@@ -263,6 +268,12 @@ class Player:
         self._completed_tracks: deque[str] = deque(maxlen=_TRACK_HISTORY_LIMIT)
         self._volume = 80
         self._muted = False
+        self._trace = trace
+        self._session_ids = count(1)
+        if trace is not None:
+            trace.event("playback_config", pyav=av.__version__, libraries=av.library_versions,
+                        prefill_ms=ms(_PREFILL_S), capacity_ms=ms(_BUFFER_S),
+                        rebuffer_ms=ms(_REBUFFER_S), sink=sink or "auto")
 
         # Native device calls can wait for an audio callback, which takes _lock.
         # Only worker threads take _sink_lock.
@@ -272,7 +283,10 @@ class Player:
     def play(self, station: str, url: str) -> None:
         session = _Playback(station, url)
         with self._lock:
-            self._cancel_locked()
+            self._cancel_locked(reason="switch")
+            if self._trace is not None:
+                session.trace_id = next(self._session_ids)
+                self._trace.event("play", session=session.trace_id)
             self._active = session
             self._fields = asdict(Status(station=station, state=PlayState.CONNECTING,
                                         message="connecting…"))
@@ -338,11 +352,13 @@ class Player:
             self._threads.discard(thread)
             raise
 
-    def _cancel_locked(self) -> bool:
+    def _cancel_locked(self, reason: str = "stop") -> bool:
         session = self._active
         if session is None or session.stopped.is_set():
             return False
         session.stopped.set()
+        if self._trace is not None:
+            self._trace.event("stop", session=session.trace_id, reason=reason)
         if session.buffer is not None:
             session.buffer.close()
             self._start_thread_locked(self._release_output, session)
@@ -355,7 +371,8 @@ class Player:
             self._fields.update(fields)
             return True
 
-    def _fill(self, session: _Playback, buffer: _AudioBuffer, frames: int) -> np.ndarray:
+    def _fill(self, session: _Playback, buffer: _AudioBuffer, frames: int,
+              emit: Emit | None = None) -> np.ndarray:
         data, played, missing, rebuffering = buffer.get(frames)
         with self._lock:
             if self._active is not session or session.stopped.is_set() or session.buffer is not buffer:
@@ -365,8 +382,12 @@ class Player:
                 if self._fields["state"] is not PlayState.BUFFERING:
                     self._fields["underruns"] += 1
                     self._fields.update(state=PlayState.BUFFERING, message="rebuffering…")
+                    if emit is not None:
+                        emit("pcm_underrun", requested_frames=frames, missing_frames=missing)
             elif self._fields["state"] is PlayState.BUFFERING:
                 self._fields.update(state=PlayState.PLAYING, message="")
+                if emit is not None:
+                    emit("pcm_recovered", total_missing_frames=self._fields["missed_frames"])
             self._fields["elapsed_s"] += played / buffer.rate
             gain = 0.0 if self._muted else self._volume / 100.0
         return data if gain == 1.0 else data * gain
@@ -374,11 +395,14 @@ class Player:
     def _worker(self, session: _Playback) -> None:
         try:
             for retry in range(_MAX_RETRIES + 1):
-                if session.stopped.is_set() or self._play_connection(session):
+                if session.stopped.is_set() or self._play_connection(session, retry + 1):
                     break
                 if retry == _MAX_RETRIES:
                     break
                 wait = min(2 ** (retry + 1), 10)
+                if self._trace is not None:
+                    self._trace.event("reconnect_wait", session=session.trace_id,
+                                      attempt=retry + 1, duration_ms=ms(wait))
                 self._publish(
                     session, state=PlayState.RECONNECTING,
                     message=f"reconnecting (attempt {retry + 1}/{_MAX_RETRIES}) in {wait}s…",
@@ -388,7 +412,7 @@ class Player:
         finally:
             self._publish(session, state=PlayState.FAILED)
 
-    def _play_connection(self, session: _Playback) -> bool:
+    def _play_connection(self, session: _Playback, attempt: int) -> bool:
         """One connection lifetime. Return True when cancelled."""
         from .audio import SinkError
 
@@ -396,15 +420,19 @@ class Player:
         sink = None
         buffer: _AudioBuffer | None = None
         recorder = None
+        emit = (partial(self._trace.event, session=session.trace_id, attempt=attempt)
+                if self._trace is not None else None)
 
         def fill(frames: int) -> np.ndarray:
             if buffer is None:
                 return np.zeros((frames, 2), dtype=np.float32)
-            return self._fill(session, buffer, frames)
+            return self._fill(session, buffer, frames, emit)
 
         def output_failed(exc: SinkError) -> None:
             if buffer is not None:
                 buffer.close()
+            if emit is not None:
+                emit("sink_error", kind=type(exc).__name__)
             self._publish(session, state=PlayState.RECONNECTING,
                           error=str(exc), message="audio device failed")
 
@@ -412,11 +440,19 @@ class Player:
             if not self._publish(session, state=PlayState.CONNECTING, message="connecting…"):
                 return True
             url = session.url
+            poll_title = url.lower().startswith(("http://", "https://"))
+            if emit is not None:
+                opened_at = time.monotonic()
+                emit("connection_open", http=poll_title)
             container = av.open(url, options=_HTTP_OPTIONS, timeout=(_IO_TIMEOUT_S, _IO_TIMEOUT_S))
+            if emit is not None:
+                emit("connection_ready", duration_ms=ms(time.monotonic() - opened_at))
             if session.stopped.is_set():
                 return True
             stream = next(iter(container.streams.audio), None)
             if stream is None:
+                if emit is not None:
+                    emit("no_audio_stream")
                 self._publish(session, error="no audio stream in source")
                 return False
 
@@ -424,7 +460,6 @@ class Player:
             source_rate = int(cc.sample_rate or 44100)
             metadata = container.metadata
             stream_title = metadata.get("StreamTitle", "")
-            poll_title = url.lower().startswith(("http://", "https://"))
             next_title_poll = time.monotonic()
             try:
                 icy_bitrate = int(metadata.get("Icy-Br", "0")) * 1000
@@ -443,9 +478,12 @@ class Player:
             ):
                 return True
 
-            sink, rate = self._open_output(session, source_rate, fill, output_failed)
+            sink, rate = self._open_output(session, source_rate, fill, output_failed, emit)
             if sink is None:
                 return True
+            if emit is not None:
+                emit("audio_format", codec=cc.name, source_rate=source_rate,
+                     pcm_rate=rate, sink=sink.name, bitrate_kbps=bitrate // 1000)
             buffer = _AudioBuffer(rate)
             with self._lock:
                 if session.stopped.is_set():
@@ -458,12 +496,26 @@ class Player:
             output_started = False
             playing_title = ""
 
-            for pkt in container.demux(stream):
+            packets = container.demux(stream)
+            decode = stream.decode
+            resample = resampler.resample
+            put_pcm = buffer.put
+            read_title = _read_stream_title
+            record_packet = self._record_packet
+            if emit is not None:
+                packets = trace_packets(emit, packets)
+                decode = timed(emit, "decode_slow", decode)
+                resample = timed(emit, "resample_slow", resample)
+                put_pcm = timed(emit, "pcm_backpressure", put_pcm)
+                read_title = timed(emit, "icy_poll_slow", read_title)
+                record_packet = timed(emit, "record_slow", record_packet)
+
+            for pkt in packets:
                 if session.stopped.is_set():
                     return True
                 if poll_title and (now := time.monotonic()) >= next_title_poll:
                     next_title_poll = now + _TITLE_POLL_S
-                    title = _read_stream_title(container)
+                    title = read_title(container)
                     if title is not None and title != stream_title:
                         stream_title = title
                         with self._lock:
@@ -477,30 +529,34 @@ class Player:
                                 playing_title = title
 
                 try:
-                    decoded = stream.decode(pkt)
-                except av.FFmpegError:
+                    decoded = decode(pkt)
+                except av.FFmpegError as exc:
+                    if emit is not None:
+                        emit("decode_error", kind=type(exc).__name__, errno=exc.errno)
                     decoded = []  # first packets of a join can be truncated
                 if pkt.size:
-                    recorder = self._record_packet(session, recorder, pkt, stream)
+                    recorder = record_packet(session, recorder, pkt, stream)
 
                 for frame in decoded:
-                    for resampled in resampler.resample(frame):
+                    for resampled in resample(frame):
                         pcm = resampled.to_ndarray().reshape(-1, 2)
                         if not output_started and buffer.frames() + len(pcm) >= prefill_target:
                             # Start after prefill even if one frame is larger than the ring.
                             prefill = prefill_target - buffer.frames()
-                            if not buffer.put(pcm[:prefill]) or not self._start_output(session, sink):
+                            if not put_pcm(pcm[:prefill]) or not self._start_output(session, sink, emit):
                                 return session.stopped.is_set()
                             pcm = pcm[prefill:]
                             output_started = True
                             playing_title = stream_title
-                        if not buffer.put(pcm):
+                        if not put_pcm(pcm):
                             return session.stopped.is_set()
 
             # Finite sources can end before prefill. Drain whatever was decoded.
+            if emit is not None:
+                emit("stream_eof")
             buffer.finish()
             if buffer.frames() and not output_started:
-                if not self._start_output(session, sink):
+                if not self._start_output(session, sink, emit):
                     return True
                 output_started = True
             if output_started:
@@ -510,12 +566,18 @@ class Player:
                     drain(session.stopped)
             return session.stopped.is_set()
         except SinkError as exc:
+            if emit is not None:
+                emit("sink_error", kind=type(exc).__name__)
             self._publish(session, error=str(exc), message="audio device failed")
             return False
         except av.FFmpegError as exc:
+            if emit is not None:
+                emit("stream_error", kind=type(exc).__name__, errno=exc.errno)
             self._publish(session, error=str(exc), message="connection lost")
             return False
         finally:
+            if emit is not None:
+                emit("connection_end", cancelled=session.stopped.is_set())
             if buffer is not None:
                 buffer.close()
             if sink is not None:
@@ -528,7 +590,7 @@ class Player:
                 except av.FFmpegError as exc:
                     self._publish(session, error=str(exc))
 
-    def _open_output(self, session: _Playback, source_rate: int, fill, on_error):
+    def _open_output(self, session: _Playback, source_rate: int, fill, on_error, emit):
         from .audio import SinkError, create_sink
 
         with self._sink_lock:
@@ -537,7 +599,8 @@ class Player:
             self._close_output_locked()
             for rate in dict.fromkeys((source_rate, _FALLBACK_RATE)):
                 try:
-                    sink = create_sink(rate, 2, fill, prefer=self._sink_pref, on_error=on_error)
+                    sink = create_sink(rate, 2, fill, prefer=self._sink_pref,
+                                       on_error=on_error, emit=emit)
                     try:
                         prepare = getattr(sink, "prepare", None)
                         if prepare is not None:
@@ -555,7 +618,7 @@ class Player:
                 self._sink = (session, sink)
                 return sink, getattr(sink, "pcm_rate", rate)
 
-    def _start_output(self, session: _Playback, sink) -> bool:
+    def _start_output(self, session: _Playback, sink, emit: Emit | None) -> bool:
         from .audio import SinkError
 
         with self._sink_lock:
@@ -565,6 +628,8 @@ class Player:
                 sink.start()
             except Exception as exc:
                 raise SinkError(str(exc)) from exc
+            if emit is not None:
+                emit("output_started")
             return True
 
     def _release_output(self, session: _Playback) -> None:

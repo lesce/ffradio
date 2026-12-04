@@ -66,6 +66,28 @@ Optional:
 FFRADIO_DEBUG=1 .venv/bin/python main.py          # periodic thread dumps (debugging)
 ```
 
+## Trace audio dropouts
+
+```sh
+.venv/bin/python main.py --trace "ffradio-$(date +%Y%m%d-%H%M%S).jsonl"
+```
+
+Play a station as usual and press `!` right after you hear a dropout. Quit with
+`q` to finish writing the trace. The file records stream reads, decoding, PCM
+buffering, SDL queue timing, terminal redraws, and process CPU and scheduling
+samples. Station URLs, station names, track titles, and audio stay out of the
+trace.
+
+On OpenBSD, you can collect a host-wide sample alongside the trace in a second
+shell. Start it just before playing and stop it with Ctrl+C after the dropout.
+
+```sh
+{
+    date -u '+%Y-%m-%dT%H:%M:%SZ'
+    vmstat -w 1
+} > ffradio-vmstat.txt
+```
+
 ## Keys
 
 **Menu:** `↑/↓` or `j/k` select · `Enter` play · `q` quit (Ctrl+C too)

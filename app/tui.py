@@ -16,6 +16,7 @@ import unicodedata
 from itertools import zip_longest
 
 from .player import PlayState, Player
+from .trace import PlaybackTrace, ms, slow
 
 LOGO = [
     "     _   _           _   _",
@@ -174,7 +175,7 @@ def _volume_bar(status, width: int) -> str:
     return "[" + "█" * filled + "·" * (width - filled) + "]"
 
 
-def draw_player(scr, status) -> None:
+def draw_player(scr, status, tracing: bool = False) -> None:
     h, w = scr.getmaxyx()
     scr.erase()
     draw_logo(scr, w, playing=status.state is PlayState.PLAYING)
@@ -232,6 +233,8 @@ def draw_player(scr, status) -> None:
             scr.addstr(row, x + 2, _clip(title, inner_w))
 
     footer = PLAYER_KEYS
+    if tracing and w > len(footer) + len(" · ! mark"):
+        footer += " · ! mark"
     scr.addstr(footer_y, max(0, (w - len(footer)) // 2), footer, curses.color_pair(6))
     if status.error:
         scr.addstr(h - 2, 3, _clip(f"last error: {status.error}", w - 6),
@@ -267,37 +270,57 @@ def draw_menu(scr, names: list[str], index: int, status=None) -> None:
     scr.refresh()
 
 
-def run(radios: dict[str, str], record_dir: str, sink: str | None = None) -> None:
-    player = Player(record_dir=record_dir, sink=sink)
+def run(radios: dict[str, str], record_dir: str, sink: str | None = None,
+        trace: PlaybackTrace | None = None) -> None:
+    player = Player(record_dir=record_dir, sink=sink, trace=trace)
     names = list(radios.keys())
     try:
-        curses.wrapper(_event_loop, player, names, radios)
+        curses.wrapper(_event_loop, player, names, radios, trace)
     finally:
         player.shutdown()
 
 
-def _event_loop(scr, player: Player, names: list[str], radios: dict[str, str]) -> None:
+def _event_loop(scr, player: Player, names: list[str], radios: dict[str, str],
+                trace: PlaybackTrace | None = None) -> None:
     curses.raw()  # Ctrl+C reaches us as a key, no traceback, no signal circus
     scr.keypad(True)
     _init_colors()
 
     page = "menu"
     index = 0
+    next_sample = 0.0
+    last_state = None
 
     while True:
+        started = time.monotonic() if trace is not None else 0.0
         status = player.status()
+        if trace is not None and (status.state is not last_state or started >= next_sample):
+            trace.event("playback", state=status.state.name, sink=status.sink_backend,
+                        elapsed_ms=ms(status.elapsed_s), pcm_buffer_ms=ms(status.buffered_s),
+                        underruns=status.underruns, missed_frames=status.missed_frames,
+                        muted=status.muted, recording=status.recording)
+            next_sample = started + 1
+            last_state = status.state
         if page == "player":
-            draw_player(scr, status)
+            draw_player(scr, status, tracing=trace is not None)
             if status.state in (PlayState.STOPPED, PlayState.FAILED):
                 page = "menu"  # connection died for good: back to the menu
         else:
             draw_menu(scr, names, index, status)
 
+        if trace is not None:
+            slow(trace.event, "tui_draw_slow", started)
         if page == "player":
             scr.timeout(100 if status.state is PlayState.PLAYING else 200)
         else:
             scr.timeout(400)
         key = scr.getch()
+        if trace is not None and key == ord("!"):
+            status = player.status()
+            trace.event("listener_mark", state=status.state.name,
+                        elapsed_ms=ms(status.elapsed_s), pcm_buffer_ms=ms(status.buffered_s),
+                        missed_frames=status.missed_frames)
+            continue
         if key == curses.KEY_RESIZE:
             continue
 

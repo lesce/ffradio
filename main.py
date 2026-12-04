@@ -26,6 +26,7 @@ def main() -> None:
     ap.add_argument("--sink", default=None, choices=["auto", "portaudio", "sdl"],
                     help="audio backend (default: auto — portaudio on macOS, "
                          "SDL2 elsewhere; SDL2 uses sndio on OpenBSD)")
+    ap.add_argument("--trace", metavar="FILE", help="write playback diagnostics to a new JSONL file")
     ap.add_argument("--version", action="version", version=f"ffradio {__version__}")
     args = ap.parse_args()
 
@@ -41,8 +42,22 @@ def main() -> None:
 
     record_dir = os.path.abspath(args.record_dir)
     sink = None if args.sink in (None, "auto") else args.sink
+    from app.trace import PlaybackTrace
     from app.tui import run
-    run(radios, record_dir, sink=sink)
+
+    trace = None
+    if args.trace is not None:
+        try:
+            trace = PlaybackTrace(args.trace)
+        except OSError as exc:
+            ap.error(f"cannot create trace file: {exc}")
+    try:
+        run(radios, record_dir, sink=sink, trace=trace)
+    finally:
+        if trace is not None:
+            trace.close()
+            if trace.error is not None:
+                print(f"ffradio: trace: {trace.error}", file=sys.stderr)
 
 
 if __name__ == "__main__":

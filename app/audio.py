@@ -22,6 +22,8 @@ from typing import Callable
 
 import numpy as np
 
+from .trace import Emit, SLOW_S, ms
+
 
 class SinkError(Exception):
     """A sink backend could not be initialised or used."""
@@ -33,16 +35,19 @@ class PortAudioSink:
     name = "portaudio"
 
     def __init__(self, rate: int, channels: int,
-                 fill_fn: Callable[[int], np.ndarray]):
+                 fill_fn: Callable[[int], np.ndarray], emit: Emit | None = None):
         import sounddevice as sd
         self._sd = sd
         self._fill_fn = fill_fn
+        self._emit = emit
         self._stream = sd.OutputStream(
             samplerate=rate, channels=channels, dtype="float32",
             blocksize=0, callback=self._cb)
         self.samples = 1024  # not used by PortAudio; informational
 
-    def _cb(self, outdata, frames, _time, _status_flags):
+    def _cb(self, outdata, frames, _time, status_flags):
+        if self._emit is not None and status_flags.output_underflow:
+            self._emit("portaudio_underflow", requested_frames=frames)
         outdata[:] = self._fill_fn(frames)
 
     def start(self) -> None:
@@ -89,6 +94,9 @@ class _SDLGlobal:
         self._active_id = 0
         self._fill = None
         self._on_error = None
+        self._emit: Emit | None = None
+        self._last_refill = 0.0
+        self._last_report = 0.0
 
     def acquire(self, rate: int, channels: int) -> None:
         """Make sure the shared device exists (opened paused).
@@ -115,7 +123,7 @@ class _SDLGlobal:
             self._period = obtained.samples / self.rate
             threading.Thread(target=self._pump, name="ffradio-sdl", daemon=True).start()
 
-    def activate(self, sid: int, fill_fn, on_error) -> None:
+    def activate(self, sid: int, fill_fn, on_error, emit: Emit | None) -> None:
         with self._condition:
             if self._active_id == sid:
                 return
@@ -126,6 +134,17 @@ class _SDLGlobal:
             self._fill = fill_fn
             self._on_error = on_error
             self.sdl2.SDL_PauseAudioDevice(self.dev, 0)
+            self._emit = emit
+            if emit is not None:
+                self._last_refill = time.monotonic()
+                self._last_report = 0.0
+                driver = self.sdl2.SDL_GetCurrentAudioDriver() or b""
+                sdl_version = self.sdl2.SDL_version()
+                self.sdl2.SDL_GetVersion(self.ctypes.byref(sdl_version))
+                emit("sdl_device", driver=driver.decode("ascii", errors="replace"),
+                     version=f"{sdl_version.major}.{sdl_version.minor}.{sdl_version.patch}",
+                     rate=self.rate, block_ms=ms(self._period),
+                     queue_target_ms=ms(_SDL_QUEUE_S), refill_interval_ms=ms(_SDL_REFILL_S))
             self._condition.notify()
 
     def deactivate(self, sid: int) -> None:
@@ -139,14 +158,32 @@ class _SDLGlobal:
         self._active_id = 0
         self._fill = None
         self._on_error = None
+        self._emit = None
 
     def _refill_locked(self, fill_fn) -> None:
+        emit = self._emit
+        started = time.monotonic() if emit is not None else 0.0
         queued = self.sdl2.SDL_GetQueuedAudioSize(self.dev) // self._bytes_per_frame
+        queried = time.monotonic() if emit is not None else 0.0
+        filled = queried
         frames = int(_SDL_QUEUE_S * self.rate) - queued
         if frames > 0:
             data = fill_fn(frames).ravel()
+            if emit is not None:
+                filled = time.monotonic()
             if self.sdl2.SDL_QueueAudio(self.dev, data.ctypes.data, data.nbytes) < 0:
                 raise SinkError(f"SDL_QueueAudio: {self.sdl2.SDL_GetError().decode()}")
+        if emit is not None:
+            finished = time.monotonic()
+            gap = started - self._last_refill
+            self._last_refill = started
+            if (not queued or gap >= _SDL_REFILL_S + SLOW_S
+                    or finished - started >= SLOW_S or started - self._last_report >= 1):
+                emit("sdl_queue", queued_ms_before=ms(queued / self.rate),
+                     submitted_frames=max(0, frames), refill_gap_ms=ms(gap),
+                     query_ms=ms(queried - started), pcm_pull_ms=ms(filled - queried),
+                     submit_ms=ms(finished - filled))
+                self._last_report = started
 
     def _pump(self) -> None:
         while True:
@@ -189,11 +226,13 @@ class SDLSink:
 
     def __init__(self, rate: int, channels: int,
                  fill_fn: Callable[[int], np.ndarray],
-                 on_error: Callable[[SinkError], None] | None = None):
+                 on_error: Callable[[SinkError], None] | None = None,
+                 emit: Emit | None = None):
         global _SDL
         self._sid = id(self)
         self._fill_fn = fill_fn
         self._on_error = on_error
+        self._emit = emit
         self._rate = rate
         self._channels = channels
         self.pcm_rate = rate  # actual device rate, final after start()
@@ -213,7 +252,7 @@ class SDLSink:
 
     def start(self) -> None:
         self.prepare()
-        _SDL.activate(self._sid, self._fill_fn, self._on_error)
+        _SDL.activate(self._sid, self._fill_fn, self._on_error, self._emit)
 
     def stop(self) -> None:
         _SDL.deactivate(self._sid)
@@ -235,15 +274,16 @@ def _candidates(prefer: str | None) -> list[str]:
 def create_sink(rate: int, channels: int,
                 fill_fn: Callable[[int], np.ndarray],
                 prefer: str | None = None,
-                on_error: Callable[[SinkError], None] | None = None):
+                on_error: Callable[[SinkError], None] | None = None,
+                emit: Emit | None = None):
     """Open the first working sink backend. Raises SinkError if none works."""
     errors = []
     for name in _candidates(prefer):
         try:
             if name == "sdl":
-                sink = SDLSink(rate, channels, fill_fn, on_error)
+                sink = SDLSink(rate, channels, fill_fn, on_error, emit)
             else:
-                sink = PortAudioSink(rate, channels, fill_fn)
+                sink = PortAudioSink(rate, channels, fill_fn, emit)
             sink.samples = 1024
             return sink
         except ImportError as exc:
